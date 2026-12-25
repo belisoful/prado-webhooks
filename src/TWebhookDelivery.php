@@ -10,9 +10,9 @@
 
 namespace Belisoful\Prado\Web\Webhooks;
 
-use Prado\IO\HttpClient\THttpClientResponse;
 use Prado\TEventParameter;
 use Prado\TPropertyValue;
+use Psr\Http\Message\ResponseInterface;
 
 /**
  * TWebhookDelivery class.
@@ -60,8 +60,8 @@ class TWebhookDelivery extends TEventParameter
 	/** @var int how many requests have been made */
 	private int $_attempts = 0;
 
-	/** @var null|\Prado\IO\HttpClient\THttpClientResponse the last response, when one arrived */
-	private ?THttpClientResponse $_response = null;
+	/** @var null|\Psr\Http\Message\ResponseInterface the last response, when one arrived */
+	private ?ResponseInterface $_response = null;
 
 	/** @var null|string the last transport failure, when the request never completed */
 	private ?string $_error = null;
@@ -97,7 +97,9 @@ class TWebhookDelivery extends TEventParameter
 	 */
 	public function getSuccessful(): bool
 	{
-		return $this->_response !== null && $this->_response->isSuccess();
+		$status = $this->_response?->getStatusCode() ?? 0;
+
+		return $status >= 200 && $status < 300;
 	}
 
 	/**
@@ -217,18 +219,18 @@ class TWebhookDelivery extends TEventParameter
 	}
 
 	/**
-	 * @return null|\Prado\IO\HttpClient\THttpClientResponse the last response, or null when
+	 * @return null|\Psr\Http\Message\ResponseInterface the last response, or null when
 	 *   no attempt ever completed.
 	 */
-	public function getResponse(): ?THttpClientResponse
+	public function getResponse(): ?ResponseInterface
 	{
 		return $this->_response;
 	}
 
 	/**
-	 * @param null|\Prado\IO\HttpClient\THttpClientResponse $value the response received.
+	 * @param null|\Psr\Http\Message\ResponseInterface $value the response received.
 	 */
-	public function setResponse(?THttpClientResponse $value): void
+	public function setResponse(?ResponseInterface $value): void
 	{
 		$this->_response = $value;
 		if ($value !== null) {

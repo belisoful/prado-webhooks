@@ -29,12 +29,19 @@ namespace Belisoful\Prado\Web\Webhooks;
  * and the second is easy to miss:
  *
  * - {@see claim} hands a delivery to one runner only.
- * - {@see succeed}, {@see reschedule} and {@see abandon} take effect only while the caller
- *   still holds the lease it claimed under. A runner whose lease expired mid-attempt must not
- *   be able to write over whoever holds the delivery now, or delete the row from under it --
- *   the first would let a third runner in alongside, and the second would drop a delivery
- *   that was still being made. {@see TWebhookQueueItem::getLeaseToken} is what a claimed
- *   delivery carries for this.
+ * - {@see reschedule} and {@see abandon} take effect only while the caller still holds the
+ *   lease it claimed under. A runner whose attempt failed after its lease expired must not be
+ *   able to write over whoever holds the delivery now: that would let a third runner in
+ *   alongside, or give up on a delivery that was still being made.
+ *   {@see TWebhookQueueItem::getLeaseToken} is what a claimed delivery carries for this.
+ *
+ * {@see succeed} is the other way round, and takes effect whoever holds the lease. That the
+ * receiver accepted the delivery is a fact another runner's lease does not change, and one
+ * that is not recorded is a delivery sent again. Once it is recorded, a late
+ * {@see reschedule} or {@see abandon} from the other runner must change nothing.
+ *
+ * A queue several runners share should be an {@see IWebhookAttemptQueue} as well, which
+ * confirms the claim and counts the attempt before each delivery instead of once a batch.
  *
  * @author Brad Anderson <belisoful@icloud.com>
  * @since 0.1.0
@@ -53,7 +60,8 @@ interface IWebhookQueue
 	 * @param int $limit how many to take at most.
 	 * @param int $leaseSeconds how long the lease lasts. It has to outlast the time an
 	 *   attempt can take, or a second runner will start the same delivery while the first
-	 *   is still sending it.
+	 *   is still sending it -- and the time the whole batch can take, unless the queue is an
+	 *   {@see IWebhookAttemptQueue}, which renews it for each delivery.
 	 * @throws \Prado\Exceptions\TConfigurationException when the queue is not usable.
 	 * @return \Belisoful\Prado\Web\Webhooks\TWebhookQueueItem[] the claimed deliveries, due
 	 *   first.
@@ -61,7 +69,8 @@ interface IWebhookQueue
 	public function claim(int $limit, int $leaseSeconds): array;
 
 	/**
-	 * Records that the target accepted the delivery.
+	 * Records that the target accepted the delivery, whether or not the caller still holds
+	 * its lease.
 	 * @param \Belisoful\Prado\Web\Webhooks\TWebhookQueueItem $item the claimed delivery.
 	 */
 	public function succeed(TWebhookQueueItem $item): void;

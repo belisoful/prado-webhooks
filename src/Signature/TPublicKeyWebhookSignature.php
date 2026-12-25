@@ -12,12 +12,17 @@ namespace Belisoful\Prado\Web\Webhooks\Signature;
 
 use Belisoful\Prado\Web\Webhooks\TWebhookPadding;
 use Belisoful\Prado\Web\Webhooks\TWebhookRequest;
+use InvalidArgumentException;
 use Prado\Caching\ICache;
 use Prado\Exceptions\TConfigurationException;
 use Prado\Exceptions\TInvalidDataValueException;
+use Prado\IO\Http\TRequest;
 use Prado\IO\HttpClient\THttpClient;
 use Prado\IO\HttpClient\THttpClientException;
+use Prado\IO\HttpClient\THttpClientOption;
+use Prado\IO\Util\TStreamHelper;
 use Prado\TPropertyValue;
+use RuntimeException;
 
 /**
  * TPublicKeyWebhookSignature class.
@@ -388,14 +393,27 @@ class TPublicKeyWebhookSignature extends TWebhookSignature implements IWebhookVe
 	protected function downloadCertificate(string $url): ?string
 	{
 		try {
-			$response = $this->getHttpClient()->download('GET', $url);
-		} catch (THttpClientException) {
+			// The body is taken as it comes: a compressed one could unpack to far more than
+			// CertificateMaxSize before that is checked.
+			$response = $this->getHttpClient()->send(new TRequest('GET', $url), [
+				THttpClientOption::DECODE_CONTENT => false,
+			]);
+			$status = $response->getStatusCode();
+			if ($status < 200 || $status >= 300) {
+				return null;
+			}
+			$body = $response->getBody();
+			if ($body->isSeekable()) {
+				$body->rewind();
+			}
+			// One byte past the limit is enough to know it was passed.
+			$certificate = TStreamHelper::copyToString($body, $this->_certificateMaxSize + 1);
+		} catch (THttpClientException | InvalidArgumentException | RuntimeException) {
+			// No answer, one that could not be read, or a URL out of the request that is not
+			// one a request can be made to.
 			return null;
 		}
-		if (!$response->isSuccess() || ($certificate = $response->getBody()) === '') {
-			return null;
-		}
-		if (strlen($certificate) > $this->_certificateMaxSize) {
+		if ($certificate === '' || strlen($certificate) > $this->_certificateMaxSize) {
 			return null;
 		}
 		if ($this->loadPublicKey($certificate) === false) {
@@ -588,7 +606,7 @@ class TPublicKeyWebhookSignature extends TWebhookSignature implements IWebhookVe
 	public function getHttpClient(): THttpClient
 	{
 		if ($this->_httpClient === null) {
-			$this->_httpClient = THttpClient::create();
+			$this->_httpClient = new THttpClient();
 			$this->_httpClient->setFollowRedirects(false);
 		}
 

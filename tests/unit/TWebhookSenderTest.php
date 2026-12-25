@@ -1,5 +1,6 @@
 <?php
 
+use Belisoful\Prado\Web\Webhooks\Signature\IWebhookSigner;
 use Belisoful\Prado\Web\Webhooks\Signature\THmacWebhookSignature;
 use Belisoful\Prado\Web\Webhooks\TWebhookDelivery;
 use Belisoful\Prado\Web\Webhooks\TWebhookEndpoint;
@@ -13,34 +14,8 @@ use Prado\Exceptions\TInvalidDataValueException;
 use Prado\IO\Async\TAsync;
 use Prado\IO\HttpClient\THttpClient;
 use Prado\IO\HttpClient\THttpClientException;
-use Prado\IO\HttpClient\THttpClientResponse;
-use Prado\Caching\ICache;
-use Prado\IO\HttpClient\TCachedHttpClient;
-
-/**
- * A transport that answers from a script and records what it was asked, so the retry policy
- * can be run without a network and without spending the wall clock on backoff.
- */
-class TestHttpClient extends THttpClient
-{
-	/** @var array<int, array{method: string, url: string, headers: array, body: ?string}> */
-	public array $requests = [];
-
-	/** @var array<int, Throwable|THttpClientResponse> answers, in order; the last one repeats */
-	public array $answers = [];
-
-	public function download(string $method, string $url, array $headers = [], ?string $body = null): THttpClientResponse
-	{
-		$this->requests[] = ['method' => $method, 'url' => $url, 'headers' => $headers, 'body' => $body];
-
-		$answer = count($this->answers) > 1 ? array_shift($this->answers) : ($this->answers[0] ?? null);
-		if ($answer instanceof Throwable) {
-			throw $answer;
-		}
-
-		return $answer ?? new THttpClientResponse(200);
-	}
-}
+use Prado\IO\Http\TResponse;
+use Prado\IO\HttpClient\THttpClientOption;
 
 /**
  * A sender that records what it would have waited instead of waiting.
@@ -145,11 +120,11 @@ class TWebhookSenderTest extends PHPUnit\Framework\TestCase
 	private const URL = 'https://example.com/hooks/prado';
 
 	private TestWebhookSender $_sender;
-	private TestHttpClient $_client;
+	private WebhookTestHttpClient $_client;
 
 	protected function setUp(): void
 	{
-		$this->_client = new TestHttpClient();
+		$this->_client = new WebhookTestHttpClient();
 		$this->_sender = new TestWebhookSender();
 		$this->_sender->setHttpClient($this->_client);
 	}
@@ -169,7 +144,7 @@ class TWebhookSenderTest extends PHPUnit\Framework\TestCase
 
 	public function testASuccessfulDeliveryIsSentOnce()
 	{
-		$this->answer(new THttpClientResponse(200));
+		$this->answer(new TResponse(200));
 
 		$deliveries = $this->_sender->send(self::URL, ['id' => 1], 'invoice.paid');
 
@@ -182,7 +157,7 @@ class TWebhookSenderTest extends PHPUnit\Framework\TestCase
 
 	public function testTheRequestCarriesThePayloadAndItsHeaders()
 	{
-		$this->answer(new THttpClientResponse(200));
+		$this->answer(new TResponse(200));
 		$this->_sender->send(self::URL, ['id' => 1], 'invoice.paid');
 
 		$request = $this->_client->requests[0];
@@ -196,7 +171,7 @@ class TWebhookSenderTest extends PHPUnit\Framework\TestCase
 
 	public function testEveryTargetGetsTheSameDeliveryIdOnItsOwnRetries()
 	{
-		$this->answer(new THttpClientResponse(500), new THttpClientResponse(200));
+		$this->answer(new TResponse(500), new TResponse(200));
 		$this->_sender->setMaxAttempts(2);
 
 		$delivery = $this->_sender->send(self::URL, ['id' => 1])[0];
@@ -208,7 +183,7 @@ class TWebhookSenderTest extends PHPUnit\Framework\TestCase
 
 	public function testDeliveryIdsDifferBetweenDeliveries()
 	{
-		$this->answer(new THttpClientResponse(200));
+		$this->answer(new TResponse(200));
 		$deliveries = $this->_sender->send([self::URL, 'https://other.example/hook'], ['id' => 1]);
 
 		$this->assertNotSame($deliveries[0]->getID(), $deliveries[1]->getID());
@@ -216,7 +191,7 @@ class TWebhookSenderTest extends PHPUnit\Framework\TestCase
 
 	public function testAServerErrorIsRetriedUntilItSucceeds()
 	{
-		$this->answer(new THttpClientResponse(503), new THttpClientResponse(200));
+		$this->answer(new TResponse(503), new TResponse(200));
 		$this->_sender->setMaxAttempts(3);
 
 		$delivery = $this->_sender->send(self::URL, ['id' => 1])[0];
@@ -229,7 +204,7 @@ class TWebhookSenderTest extends PHPUnit\Framework\TestCase
 	public function testAClientErrorIsNotRetried()
 	{
 		// The receiver understood the request and refused it; sending it again cannot help.
-		$this->answer(new THttpClientResponse(400));
+		$this->answer(new TResponse(400));
 		$this->_sender->setMaxAttempts(5);
 
 		$delivery = $this->_sender->send(self::URL, ['id' => 1])[0];
@@ -241,7 +216,7 @@ class TWebhookSenderTest extends PHPUnit\Framework\TestCase
 
 	public function testATooManyRequestsIsRetriedEvenThoughItIsAClientError()
 	{
-		$this->answer(new THttpClientResponse(429), new THttpClientResponse(200));
+		$this->answer(new TResponse(429), new TResponse(200));
 		$this->_sender->setMaxAttempts(2);
 
 		$this->assertTrue($this->_sender->send(self::URL, ['id' => 1])[0]->getSuccessful());
@@ -249,7 +224,7 @@ class TWebhookSenderTest extends PHPUnit\Framework\TestCase
 
 	public function testRetriesRunOutAndTheDeliveryFails()
 	{
-		$this->answer(new THttpClientResponse(500));
+		$this->answer(new TResponse(500));
 		$this->_sender->setMaxAttempts(3);
 
 		$delivery = $this->_sender->send(self::URL, ['id' => 1])[0];
@@ -261,7 +236,7 @@ class TWebhookSenderTest extends PHPUnit\Framework\TestCase
 
 	public function testTheBackoffDoublesAndIsNotWaitedAfterTheLastAttempt()
 	{
-		$this->answer(new THttpClientResponse(500));
+		$this->answer(new TResponse(500));
 		$this->_sender->setMaxAttempts(4);
 		$this->_sender->setRetryDelay(100);
 
@@ -273,8 +248,8 @@ class TWebhookSenderTest extends PHPUnit\Framework\TestCase
 	public function testARetryAfterOverridesTheBackoff()
 	{
 		$this->answer(
-			new THttpClientResponse(429, ['Retry-After' => '2'], ''),
-			new THttpClientResponse(200)
+			new TResponse(429, ['Retry-After' => '2'], ''),
+			new TResponse(200)
 		);
 		$this->_sender->setMaxAttempts(2);
 		$this->_sender->setRetryDelay(100);
@@ -286,7 +261,7 @@ class TWebhookSenderTest extends PHPUnit\Framework\TestCase
 
 	public function testAnAbsurdRetryAfterIsCapped()
 	{
-		$this->answer(new THttpClientResponse(503, ['Retry-After' => '86400'], ''), new THttpClientResponse(200));
+		$this->answer(new TResponse(503, ['Retry-After' => '86400'], ''), new TResponse(200));
 		$this->_sender->setMaxAttempts(2);
 
 		$this->_sender->send(self::URL, ['id' => 1]);
@@ -298,8 +273,8 @@ class TWebhookSenderTest extends PHPUnit\Framework\TestCase
 	{
 		// RFC 9110 §10.2.3 allows a date as well as a number of seconds.
 		$this->answer(
-			new THttpClientResponse(503, ['Retry-After' => gmdate('D, d M Y H:i:s', time() + 5) . ' GMT'], ''),
-			new THttpClientResponse(200)
+			new TResponse(503, ['Retry-After' => gmdate('D, d M Y H:i:s', time() + 5) . ' GMT'], ''),
+			new TResponse(200)
 		);
 		$this->_sender->setMaxAttempts(2);
 		$this->_sender->setRetryDelay(100);
@@ -315,8 +290,8 @@ class TWebhookSenderTest extends PHPUnit\Framework\TestCase
 	public function testAnHttpDateRetryAfterFarOutIsCapped()
 	{
 		$this->answer(
-			new THttpClientResponse(503, ['Retry-After' => 'Wed, 21 Oct 2099 07:28:00 GMT'], ''),
-			new THttpClientResponse(200)
+			new TResponse(503, ['Retry-After' => 'Wed, 21 Oct 2099 07:28:00 GMT'], ''),
+			new TResponse(200)
 		);
 		$this->_sender->setMaxAttempts(2);
 		$this->_sender->setMaxRetryDelay(4000);
@@ -329,8 +304,8 @@ class TWebhookSenderTest extends PHPUnit\Framework\TestCase
 	public function testAnHttpDateRetryAfterAlreadyPastMeansNow()
 	{
 		$this->answer(
-			new THttpClientResponse(503, ['Retry-After' => 'Wed, 21 Oct 2015 07:28:00 GMT'], ''),
-			new THttpClientResponse(200)
+			new TResponse(503, ['Retry-After' => 'Wed, 21 Oct 2015 07:28:00 GMT'], ''),
+			new TResponse(200)
 		);
 		$this->_sender->setMaxAttempts(2);
 		$this->_sender->setRetryDelay(100);
@@ -343,8 +318,8 @@ class TWebhookSenderTest extends PHPUnit\Framework\TestCase
 	public function testAnUnreadableRetryAfterFallsBackToTheBackoff()
 	{
 		$this->answer(
-			new THttpClientResponse(503, ['Retry-After' => 'soon'], ''),
-			new THttpClientResponse(200)
+			new TResponse(503, ['Retry-After' => 'soon'], ''),
+			new TResponse(200)
 		);
 		$this->_sender->setMaxAttempts(2);
 		$this->_sender->setRetryDelay(100);
@@ -358,8 +333,8 @@ class TWebhookSenderTest extends PHPUnit\Framework\TestCase
 	{
 		// A negative wait is an error at best; it must clamp to nothing.
 		$this->answer(
-			new THttpClientResponse(429, ['Retry-After' => '-5'], ''),
-			new THttpClientResponse(200)
+			new TResponse(429, ['Retry-After' => '-5'], ''),
+			new TResponse(200)
 		);
 		$this->_sender->setMaxAttempts(2);
 		$this->_sender->setRetryDelay(100);
@@ -374,20 +349,20 @@ class TWebhookSenderTest extends PHPUnit\Framework\TestCase
 		$sender = new TWebhookSender();
 		$sender->setMaxRetryDelay(1000);
 
-		$this->assertSame(2000, $sender->parseRetryAfter(new THttpClientResponse(429, ['Retry-After' => '2'])));
-		$this->assertSame(1500, $sender->parseRetryAfter(new THttpClientResponse(429, ['Retry-After' => ' 1.5 '])));
-		$this->assertSame(0, $sender->parseRetryAfter(new THttpClientResponse(429, ['Retry-After' => '-1'])));
-		$this->assertSame(86400000, $sender->parseRetryAfter(new THttpClientResponse(429, ['Retry-After' => '86400'])), 'uncapped: the cap is the caller\'s');
-		$this->assertNull($sender->parseRetryAfter(new THttpClientResponse(429)));
-		$this->assertNull($sender->parseRetryAfter(new THttpClientResponse(429, ['Retry-After' => ''])));
-		$this->assertNull($sender->parseRetryAfter(new THttpClientResponse(429, ['Retry-After' => 'never'])));
+		$this->assertSame(2000, $sender->parseRetryAfter(new TResponse(429, ['Retry-After' => '2'])));
+		$this->assertSame(1500, $sender->parseRetryAfter(new TResponse(429, ['Retry-After' => ' 1.5 '])));
+		$this->assertSame(0, $sender->parseRetryAfter(new TResponse(429, ['Retry-After' => '-1'])));
+		$this->assertSame(86400000, $sender->parseRetryAfter(new TResponse(429, ['Retry-After' => '86400'])), 'uncapped: the cap is the caller\'s');
+		$this->assertNull($sender->parseRetryAfter(new TResponse(429)));
+		$this->assertNull($sender->parseRetryAfter(new TResponse(429, ['Retry-After' => ''])));
+		$this->assertNull($sender->parseRetryAfter(new TResponse(429, ['Retry-After' => 'never'])));
 
 		$future = $sender->parseRetryAfter(
-			new THttpClientResponse(429, ['Retry-After' => gmdate('D, d M Y H:i:s', time() + 7200) . ' GMT'])
+			new TResponse(429, ['Retry-After' => gmdate('D, d M Y H:i:s', time() + 7200) . ' GMT'])
 		);
 		$this->assertGreaterThanOrEqual(7199000, $future);
 		$this->assertLessThanOrEqual(7200000, $future);
-		$this->assertSame(0, $sender->parseRetryAfter(new THttpClientResponse(429, ['Retry-After' => 'Thu, 01 Jan 2015 00:00:00 GMT'])));
+		$this->assertSame(0, $sender->parseRetryAfter(new TResponse(429, ['Retry-After' => 'Thu, 01 Jan 2015 00:00:00 GMT'])));
 	}
 
 	public function testTheBackoffDoesNotOverflowAtHighAttemptCounts()
@@ -404,7 +379,7 @@ class TWebhookSenderTest extends PHPUnit\Framework\TestCase
 
 	public function testSixtyFourAttemptsNeverWaitNothingAndNeverWaitPastTheCeiling()
 	{
-		$this->answer(new THttpClientResponse(500));
+		$this->answer(new TResponse(500));
 		$this->_sender->setMaxAttempts(64);
 		$this->_sender->setRetryDelay(1000);
 		$this->_sender->setMaxRetryDelay(30000);
@@ -422,10 +397,10 @@ class TWebhookSenderTest extends PHPUnit\Framework\TestCase
 	public function testMaxRetryDelayCapsTheBackoffAndTheRetryAfterAlike()
 	{
 		$this->answer(
-			new THttpClientResponse(500),
-			new THttpClientResponse(503, ['Retry-After' => '30'], ''),
-			new THttpClientResponse(500),
-			new THttpClientResponse(200)
+			new TResponse(500),
+			new TResponse(503, ['Retry-After' => '30'], ''),
+			new TResponse(500),
+			new TResponse(200)
 		);
 		$this->_sender->setMaxAttempts(4);
 		$this->_sender->setRetryDelay(100);
@@ -451,7 +426,7 @@ class TWebhookSenderTest extends PHPUnit\Framework\TestCase
 	{
 		// Built lazily inside the loop, a bad third specification threw after the first two
 		// had been sent -- and their delivery records went with the exception.
-		$this->answer(new THttpClientResponse(200));
+		$this->answer(new TResponse(200));
 
 		try {
 			$this->_sender->send([self::URL, 'https://other.example/hook', 42], ['id' => 1]);
@@ -464,23 +439,104 @@ class TWebhookSenderTest extends PHPUnit\Framework\TestCase
 
 	public function testASubstitutedClientCannotFollowRedirects()
 	{
-		// Following a 3xx posts the signed body somewhere the subscriber did not name, so the
-		// setting is forced off on every delivery rather than trusted on the client.
+		// Following a 3xx posts the signed body somewhere the subscriber did not name, so it
+		// is refused with every request rather than trusted to the client's own setting.
 		$this->_client->setFollowRedirects(true);
-		$this->answer(new THttpClientResponse(200));
+		$this->answer(new TResponse(307, ['Location' => 'https://elsewhere.example/hook']), new TResponse(200));
 
+		$delivery = $this->_sender->send(self::URL, ['id' => 1])[0];
+
+		$this->assertSame([self::URL], $this->_client->urls(), 'the redirect target was never asked');
+		$this->assertFalse($delivery->getSuccessful());
+		$this->assertSame('HTTP 307', $delivery->getStatusText());
+		$this->assertTrue($this->_client->getFollowRedirects(), 'the client is the application\'s, and left as it was');
+	}
+
+	public function testAClientThatThrowsForErrorStatusesStillReportsThem()
+	{
+		$this->_client->setHttpErrors(true);
+		$this->answer(new TResponse(400));
+
+		$this->assertSame('HTTP 400', $this->_sender->send(self::URL, ['id' => 1])[0]->getStatusText());
+	}
+
+	public function testACompressedResponseIsNotAskedFor()
+	{
+		// Nothing reads the body, and one that would not decode after a 2xx would send an
+		// accepted delivery again.
 		$this->_sender->send(self::URL, ['id' => 1]);
 
-		$this->assertFalse($this->_client->getFollowRedirects());
+		$this->assertFalse($this->_client->requests[0]['options'][THttpClientOption::DECODE_CONTENT]);
+	}
 
-		$this->_client->setFollowRedirects(true);
-		$this->_sender->send(self::URL, ['id' => 1]);
-		$this->assertFalse($this->_client->getFollowRedirects(), 'and again on the next delivery');
+	/** @return array<string, array{0: string, 1: string}> a URL as written, and as requested. */
+	public static function rewrittenUrls(): array
+	{
+		return [
+			'host case' => ['https://Example.com/Hook', 'https://example.com/Hook'],
+			'default port' => ['https://example.com:443/hook', 'https://example.com/hook'],
+			'brackets' => ['https://example.com/hook?tag[]=1', 'https://example.com/hook?tag%5B%5D=1'],
+			'empty query' => ['https://example.com/hook?', 'https://example.com/hook'],
+			'fragment' => ['https://example.com/hook#top', 'https://example.com/hook'],
+			'nothing to do' => ['https://example.com/a%2Fb?x=a+b', 'https://example.com/a%2Fb?x=a+b'],
+		];
+	}
+
+	#[PHPUnit\Framework\Attributes\DataProvider('rewrittenUrls')]
+	public function testAUrlIsSignedAsItIsRequested(string $written, string $requested)
+	{
+		// The receiver only sees the URL on the wire. Signed as the target wrote it, a
+		// delivery whose URL the framework normalizes would never verify.
+		$signature = new THmacWebhookSignature();
+		$signature->setSecret('s3cret');
+		$signature->setHeader('X-Signature');
+		$signature->setPayloadFormat('{url}.{body}');
+		$target = TWebhookTarget::ensure($written);
+		$target->setSignature($signature);
+
+		$this->_sender->send($target, ['id' => 1]);
+
+		$this->assertSame([$requested], $this->_client->urls());
+		$this->assertSame(
+			hash_hmac('sha256', $requested . '.{"id":1}', 's3cret'),
+			$this->_client->requests[0]['headers']['X-Signature']
+		);
+	}
+
+	public function testARequestThatCannotBeMadeCostsOnlyItsOwnDelivery()
+	{
+		// Neither is a request at all, so neither is retried, and neither may keep the
+		// delivery after it from going out.
+		$deliveries = $this->_sender->send([
+			['url' => self::URL, 'headers' => ['X-Tenant' => "7\r\nX-Injected: 1"]],
+			['url' => 'https://münchen.example/hook'],
+			self::URL,
+		], ['id' => 1]);
+
+		$this->assertSame([false, false, true], array_map(static fn ($d) => $d->getSuccessful(), $deliveries));
+		$this->assertSame([1, 1, 1], array_map(static fn ($d) => $d->getAttempts(), $deliveries));
+		$this->assertNotSame('not attempted', $deliveries[0]->getStatusText());
+		$this->assertSame([], $this->_sender->pauses);
+		$this->assertSame([self::URL], $this->_client->urls());
+	}
+
+	public function testASignersOwnInvalidArgumentIsNotMistakenForABadRequest()
+	{
+		$target = TWebhookTarget::ensure(self::URL);
+		$target->setSignature(new class () implements IWebhookSigner {
+			public function sign(TWebhookRequest $request): array
+			{
+				throw new InvalidArgumentException('the signer broke');
+			}
+		});
+
+		$this->expectException(InvalidArgumentException::class);
+		$this->_sender->send($target, ['id' => 1]);
 	}
 
 	public function testAThrowingDeliveredHandlerPropagatesFromAnInlineSend()
 	{
-		$this->answer(new THttpClientResponse(200));
+		$this->answer(new TResponse(200));
 		$this->_sender->onDelivered[] = function () {
 			throw new RuntimeException('the handler broke');
 		};
@@ -492,7 +548,7 @@ class TWebhookSenderTest extends PHPUnit\Framework\TestCase
 
 	public function testAThrowingHandlerIsRecordedOnTheDeliveryWhenContained()
 	{
-		$this->answer(new THttpClientResponse(200));
+		$this->answer(new TResponse(200));
 		$this->_sender->setContainHandlerErrors(true);
 		$this->_sender->onDelivered[] = function () {
 			throw new RuntimeException('the handler broke');
@@ -506,7 +562,7 @@ class TWebhookSenderTest extends PHPUnit\Framework\TestCase
 
 	public function testAThrowingFailedHandlerIsContainedToo()
 	{
-		$this->answer(new THttpClientResponse(500));
+		$this->answer(new TResponse(500));
 		$this->_sender->setMaxAttempts(1);
 		$this->_sender->setContainHandlerErrors(true);
 		$this->_sender->onFailed[] = function () {
@@ -521,7 +577,7 @@ class TWebhookSenderTest extends PHPUnit\Framework\TestCase
 
 	public function testADeliveryWhoseHandlersReturnedHasNoHandlerError()
 	{
-		$this->answer(new THttpClientResponse(200));
+		$this->answer(new TResponse(200));
 		$this->_sender->setContainHandlerErrors(true);
 		$this->_sender->onDelivered[] = function () {
 		};
@@ -543,7 +599,7 @@ class TWebhookSenderTest extends PHPUnit\Framework\TestCase
 
 	public function testATransportFailureFollowedByASuccess()
 	{
-		$this->answer(new THttpClientException('Connection refused'), new THttpClientResponse(200));
+		$this->answer(new THttpClientException('Connection refused'), new TResponse(200));
 		$this->_sender->setMaxAttempts(2);
 
 		$delivery = $this->_sender->send(self::URL, ['id' => 1])[0];
@@ -554,7 +610,7 @@ class TWebhookSenderTest extends PHPUnit\Framework\TestCase
 
 	public function testTheRetryStatusListIsConfigurable()
 	{
-		$this->answer(new THttpClientResponse(418));
+		$this->answer(new TResponse(418));
 		$this->_sender->setRetryStatusCodes('418, 500');
 		$this->_sender->setMaxAttempts(2);
 
@@ -566,7 +622,7 @@ class TWebhookSenderTest extends PHPUnit\Framework\TestCase
 	{
 		$signature = new THmacWebhookSignature();
 		$signature->setSecret('per-subscriber');
-		$this->answer(new THttpClientResponse(200));
+		$this->answer(new TResponse(200));
 
 		$this->_sender->send([['url' => self::URL, 'secret' => 'per-subscriber']], ['id' => 1]);
 
@@ -579,7 +635,7 @@ class TWebhookSenderTest extends PHPUnit\Framework\TestCase
 		$fallback = new THmacWebhookSignature();
 		$fallback->setSecret('shared');
 		$this->_sender->setSignature($fallback);
-		$this->answer(new THttpClientResponse(200));
+		$this->answer(new TResponse(200));
 
 		$this->_sender->send(self::URL, ['id' => 1]);
 
@@ -591,7 +647,7 @@ class TWebhookSenderTest extends PHPUnit\Framework\TestCase
 		$fallback = new THmacWebhookSignature();
 		$fallback->setSecret('shared');
 		$this->_sender->setSignature($fallback);
-		$this->answer(new THttpClientResponse(200));
+		$this->answer(new TResponse(200));
 
 		$this->_sender->send([['url' => self::URL, 'secret' => 'per-subscriber']], ['id' => 1]);
 
@@ -613,7 +669,7 @@ class TWebhookSenderTest extends PHPUnit\Framework\TestCase
 
 		$target = TWebhookTarget::ensure(self::URL);
 		$target->setSignature($signature);
-		$this->answer(new THttpClientResponse(500), new THttpClientResponse(200));
+		$this->answer(new TResponse(500), new TResponse(200));
 		$this->_sender->setMaxAttempts(2);
 
 		$this->_sender->send($target, ['id' => 1]);
@@ -644,7 +700,7 @@ class TWebhookSenderTest extends PHPUnit\Framework\TestCase
 		$url = self::URL . '?webhook=twilio';
 		$target = TWebhookTarget::ensure(['url' => $url, 'contentType' => 'application/x-www-form-urlencoded']);
 		$target->setSignature($this->twilio());
-		$this->answer(new THttpClientResponse(200));
+		$this->answer(new TResponse(200));
 
 		$this->_sender->send($target, ['From' => '+15005550006', 'CallSid' => 'CA123', 'Body' => 'a b']);
 
@@ -682,7 +738,7 @@ class TWebhookSenderTest extends PHPUnit\Framework\TestCase
 		// A JSON body parses to nothing in a receiver's $_POST, so {params} is empty there
 		// and is empty here.
 		$this->_sender->setSignature($this->twilio());
-		$this->answer(new THttpClientResponse(200));
+		$this->answer(new TResponse(200));
 
 		$this->_sender->send(self::URL, ['From' => '+15005550006']);
 
@@ -700,7 +756,7 @@ class TWebhookSenderTest extends PHPUnit\Framework\TestCase
 		$signature->setPayloadFormat('{params}');
 		$target = TWebhookTarget::ensure(['url' => self::URL, 'contentType' => 'application/x-www-form-urlencoded']);
 		$target->setSignature($signature);
-		$this->answer(new THttpClientResponse(200));
+		$this->answer(new TResponse(200));
 		$this->_sender->onSending[] = function ($sender, TWebhookDelivery $delivery) {
 			$delivery->setBody('b=2&a=1&n%5Bx%5D=3');
 		};
@@ -725,7 +781,7 @@ class TWebhookSenderTest extends PHPUnit\Framework\TestCase
 			'headers' => ['content-type' => 'application/x-www-form-urlencoded; charset=utf-8'],
 		]);
 		$target->setSignature($signature);
-		$this->answer(new THttpClientResponse(200));
+		$this->answer(new TResponse(200));
 
 		$this->_sender->send($target, 'a=1&b=2');
 
@@ -750,7 +806,7 @@ class TWebhookSenderTest extends PHPUnit\Framework\TestCase
 		$signature->setPayloadFormat('{params}');
 		$target = TWebhookTarget::ensure(['url' => self::URL, 'contentType' => 'application/x-www-form-urlencoded']);
 		$target->setSignature($signature);
-		$this->answer(new THttpClientResponse(200));
+		$this->answer(new TResponse(200));
 
 		$this->_sender->send($target, []);
 
@@ -771,7 +827,7 @@ class TWebhookSenderTest extends PHPUnit\Framework\TestCase
 		}
 		$target = TWebhookTarget::ensure(['url' => self::URL, 'contentType' => 'application/x-www-form-urlencoded']);
 		$target->setSignature($this->twilio());
-		$this->answer(new THttpClientResponse(200));
+		$this->answer(new TResponse(200));
 
 		$this->_sender->send($target, $fields);
 
@@ -781,7 +837,7 @@ class TWebhookSenderTest extends PHPUnit\Framework\TestCase
 
 	public function testEventsAreRaisedForADeliveryThatSucceeds()
 	{
-		$this->answer(new THttpClientResponse(200));
+		$this->answer(new TResponse(200));
 		$seen = [];
 		foreach (['onSending', 'onDelivered', 'onFailed'] as $event) {
 			$this->_sender->attachEventHandler($event, function ($sender, $delivery) use (&$seen, $event) {
@@ -796,7 +852,7 @@ class TWebhookSenderTest extends PHPUnit\Framework\TestCase
 
 	public function testEventsAreRaisedForADeliveryThatFails()
 	{
-		$this->answer(new THttpClientResponse(500));
+		$this->answer(new TResponse(500));
 		$this->_sender->setMaxAttempts(1);
 		$seen = [];
 		foreach (['onSending', 'onDelivered', 'onFailed'] as $event) {
@@ -812,7 +868,7 @@ class TWebhookSenderTest extends PHPUnit\Framework\TestCase
 
 	public function testAHandlerMayAddHeadersBeforeSending()
 	{
-		$this->answer(new THttpClientResponse(200));
+		$this->answer(new TResponse(200));
 		$this->_sender->onSending[] = function ($sender, TWebhookDelivery $delivery) {
 			$delivery->setHeaders($delivery->getHeaders() + ['X-Tenant' => '7']);
 		};
@@ -826,7 +882,7 @@ class TWebhookSenderTest extends PHPUnit\Framework\TestCase
 	{
 		$signature = new THmacWebhookSignature();
 		$signature->setSecret('s3cret');
-		$this->answer(new THttpClientResponse(200));
+		$this->answer(new TResponse(200));
 		$this->_sender->setSignature($signature);
 		$this->_sender->onSending[] = function ($sender, TWebhookDelivery $delivery) {
 			$delivery->setBody('{"rewritten":true}');
@@ -861,7 +917,7 @@ class TWebhookSenderTest extends PHPUnit\Framework\TestCase
 
 	public function testATargetThatDidNotSubscribeToTheEventIsSkipped()
 	{
-		$this->answer(new THttpClientResponse(200));
+		$this->answer(new TResponse(200));
 		$deliveries = $this->_sender->send([
 			['url' => self::URL, 'events' => ['invoice.paid']],
 			['url' => 'https://other.example/hook', 'events' => ['invoice.failed']],
@@ -875,7 +931,7 @@ class TWebhookSenderTest extends PHPUnit\Framework\TestCase
 
 	public function testOneTargetNeedNotBeWrappedInAnArray()
 	{
-		$this->answer(new THttpClientResponse(200));
+		$this->answer(new TResponse(200));
 		$target = TWebhookTarget::ensure(self::URL);
 
 		$this->assertCount(1, $this->_sender->send($target, ['id' => 1]));
@@ -884,7 +940,7 @@ class TWebhookSenderTest extends PHPUnit\Framework\TestCase
 
 	public function testAStringPayloadIsSentAsGiven()
 	{
-		$this->answer(new THttpClientResponse(200));
+		$this->answer(new TResponse(200));
 		$this->_sender->send(self::URL, '<xml/>');
 
 		$this->assertSame('<xml/>', $this->_client->requests[0]['body']);
@@ -892,7 +948,7 @@ class TWebhookSenderTest extends PHPUnit\Framework\TestCase
 
 	public function testAFormContentTypeEncodesAsAForm()
 	{
-		$this->answer(new THttpClientResponse(200));
+		$this->answer(new TResponse(200));
 		$this->_sender->send(
 			[['url' => self::URL, 'contentType' => 'application/x-www-form-urlencoded']],
 			['id' => 1, 'name' => 'a b']
@@ -910,7 +966,7 @@ class TWebhookSenderTest extends PHPUnit\Framework\TestCase
 
 	public function testTheTargetsOwnLimitsOverrideTheSenders()
 	{
-		$this->answer(new THttpClientResponse(500));
+		$this->answer(new TResponse(500));
 		$this->_sender->setMaxAttempts(5);
 		$this->_sender->setRetryDelay(1000);
 
@@ -933,7 +989,7 @@ class TWebhookSenderTest extends PHPUnit\Framework\TestCase
 		$signature->setPayloadFormat('{id}.{body}');
 		$this->_sender->setSignature($signature);
 		$this->_sender->setMaxAttempts(3);
-		$this->answer(new THttpClientResponse(500), new THttpClientResponse(500), new THttpClientResponse(200));
+		$this->answer(new TResponse(500), new TResponse(500), new TResponse(200));
 
 		$delivery = $this->_sender->send(self::URL, ['id' => 1])[0];
 
@@ -949,7 +1005,7 @@ class TWebhookSenderTest extends PHPUnit\Framework\TestCase
 		$signature = new THmacWebhookSignature();
 		$signature->setSecret('s3cret');
 		$signature->setIdHeader('webhook-id');
-		$this->answer(new THttpClientResponse(200));
+		$this->answer(new TResponse(200));
 
 		$this->_sender->send(
 			[['url' => self::URL, 'secret' => 's3cret', 'headers' => ['webhook-id' => 'chosen-by-the-app']]],
@@ -968,7 +1024,7 @@ class TWebhookSenderTest extends PHPUnit\Framework\TestCase
 
 	public function testADeliveryRecordsHowLongItTook()
 	{
-		$this->answer(new THttpClientResponse(200));
+		$this->answer(new TResponse(200));
 		$delivery = $this->_sender->send(self::URL, ['id' => 1])[0];
 
 		$this->assertGreaterThan(0.0, $delivery->getDuration());
@@ -982,7 +1038,7 @@ class TWebhookSenderTest extends PHPUnit\Framework\TestCase
 		$sender->setHttpClient($this->_client);
 		$sender->setMaxAttempts(2);
 		$sender->setRetryDelay(20);
-		$this->answer(new THttpClientResponse(500), new THttpClientResponse(200));
+		$this->answer(new TResponse(500), new TResponse(200));
 
 		$started = microtime(true);
 		$sender->send(self::URL, ['id' => 1]);
@@ -999,7 +1055,7 @@ class TWebhookSenderTest extends PHPUnit\Framework\TestCase
 		$sender->setHttpClient($this->_client);
 		$sender->setMaxAttempts(2);
 		$sender->setRetryDelay(20);
-		$this->answer(new THttpClientResponse(500), new THttpClientResponse(200));
+		$this->answer(new TResponse(500), new TResponse(200));
 
 		$future = TAsync::run(fn () => $sender->send(self::URL, ['id' => 1]));
 
@@ -1074,14 +1130,14 @@ class TWebhookSenderTest extends PHPUnit\Framework\TestCase
 		// would turn "wait forever" into "retry now".
 		$sender = new TWebhookSender();
 
-		$this->assertSame(PHP_INT_MAX, $sender->parseRetryAfter(new THttpClientResponse(429, ['Retry-After' => '9223372036854775807'])));
-		$this->assertSame(PHP_INT_MAX, $sender->parseRetryAfter(new THttpClientResponse(429, ['Retry-After' => '1e30'])));
-		$this->assertSame(4000000000000000000, $sender->parseRetryAfter(new THttpClientResponse(429, ['Retry-After' => '4000000000000000'])));
+		$this->assertSame(PHP_INT_MAX, $sender->parseRetryAfter(new TResponse(429, ['Retry-After' => '9223372036854775807'])));
+		$this->assertSame(PHP_INT_MAX, $sender->parseRetryAfter(new TResponse(429, ['Retry-After' => '1e30'])));
+		$this->assertSame(4000000000000000000, $sender->parseRetryAfter(new TResponse(429, ['Retry-After' => '4000000000000000'])));
 	}
 
 	public function testATargetsOwnUserAgentIsNotSentTwiceInAnotherCase()
 	{
-		$this->answer(new THttpClientResponse(200));
+		$this->answer(new TResponse(200));
 		$this->_sender->send([['url' => self::URL, 'headers' => ['user-agent' => 'Mine/1']]], ['id' => 1]);
 
 		$names = array_filter(
@@ -1096,100 +1152,40 @@ class TWebhookSenderTest extends PHPUnit\Framework\TestCase
 	{
 		// strtotime reads `@<seconds>` as a date, and its distance from now in milliseconds is
 		// past what an int holds; returned as a float, it was a TypeError that aborted send().
-		$this->assertSame(PHP_INT_MAX, $this->_sender->parseRetryAfter(new THttpClientResponse(503, ['Retry-After' => '@99999999999999999'])));
+		$this->assertSame(PHP_INT_MAX, $this->_sender->parseRetryAfter(new TResponse(503, ['Retry-After' => '@99999999999999999'])));
 
 		$this->_sender->setMaxAttempts(2);
-		$this->answer(new THttpClientResponse(503, ['Retry-After' => '@99999999999999999']), new THttpClientResponse(200));
+		$this->answer(new TResponse(503, ['Retry-After' => '@99999999999999999']), new TResponse(200));
 		$delivery = $this->_sender->send(self::URL, ['id' => 1])[0];
 
 		$this->assertTrue($delivery->getSuccessful());
 		$this->assertSame([$this->_sender->getMaxRetryDelay()], $this->_sender->pauses, 'capped like any other');
 	}
 
-	public function testTheClientACacheWrapperHoldsCannotFollowRedirectsEither()
+	public function testEveryAttemptCarriesItsOwnTimeout()
 	{
-		// TCachedHttpClient keeps its own settings and hands a POST straight to the client it
-		// wraps, so a setting made on the wrapper alone never reached the request.
-		$this->_client->setFollowRedirects(true);
-		$this->_client->setTimeout(30);
-		$cache = new class () implements ICache {
-			public static function getIsAvailable(): bool
-			{
-				return true;
-			}
-
-			public function get($id)
-			{
-				return false;
-			}
-
-			public function set($id, $value, $expire = 0, $dependency = null)
-			{
-				return true;
-			}
-
-			public function add($id, $value, $expire = 0, $dependency = null)
-			{
-				return true;
-			}
-
-			public function delete($id)
-			{
-				return true;
-			}
-
-			public function flush()
-			{
-				return true;
-			}
-		};
-		$this->_sender->setHttpClient(new TCachedHttpClient($this->_client, $cache));
-		$this->_sender->setTimeout(4);
-		$this->answer(new THttpClientResponse(200));
-
-		$this->_sender->send(self::URL, ['id' => 1]);
-
-		$this->assertCount(1, $this->_client->requests, 'the POST went to the wrapped client');
-		$this->assertFalse($this->_client->getFollowRedirects());
-		$this->assertSame(4, (int) $this->_client->getTimeout());
-	}
-
-	public function testEveryAttemptSetsItsOwnTimeout()
-	{
-		// A backoff yields the fiber, and another delivery on the same client can set its own
-		// timeout meanwhile; the retry must not inherit it.
-		$client = new class () extends TestHttpClient {
-			public array $timeouts = [];
-
-			public function download(string $method, string $url, array $headers = [], ?string $body = null): THttpClientResponse
-			{
-				$this->timeouts[] = (int) $this->getTimeout();
-
-				return parent::download($method, $url, $headers, $body);
-			}
-		};
+		// A backoff yields the fiber, and another delivery or the application can set the
+		// shared client's timeout meanwhile; the retry must not inherit it.
 		$sender = new class () extends TestWebhookSender {
-			public ?THttpClient $other = null;
-
 			protected function pause(int $milliseconds): void
 			{
 				parent::pause($milliseconds);
-				$this->other?->setTimeout(99);
+				$this->getHttpClient()->setTimeout(99);
 			}
 		};
-		$sender->setHttpClient($client);
-		$sender->other = $client;
+		$sender->setHttpClient($this->_client);
 		$sender->setTimeout(7);
-		$client->answers = [new THttpClientResponse(503), new THttpClientResponse(200)];
+		$this->answer(new TResponse(503), new TResponse(200));
 
 		$sender->send(self::URL, ['id' => 1]);
 
-		$this->assertSame([7, 7], $client->timeouts);
+		$options = array_column($this->_client->requests, 'options');
+		$this->assertSame([7, 7], array_column($options, THttpClientOption::TIMEOUT));
 	}
 
 	public function testContainingHandlerErrorsCoversTheCallbackAndNothingAfter()
 	{
-		$this->answer(new THttpClientResponse(200));
+		$this->answer(new TResponse(200));
 		$this->_sender->onDelivered[] = function () {
 			throw new RuntimeException('the handler broke');
 		};
@@ -1212,7 +1208,7 @@ class TWebhookSenderTest extends PHPUnit\Framework\TestCase
 		} catch (LogicException $e) {
 			$this->assertSame('the callback broke', $e->getMessage());
 		}
-		$this->answer(new THttpClientResponse(200));
+		$this->answer(new TResponse(200));
 		$this->_sender->onDelivered[] = function () {
 			throw new RuntimeException('the handler broke');
 		};
@@ -1232,7 +1228,7 @@ class TWebhookSenderTest extends PHPUnit\Framework\TestCase
 		$sender->onDelivered[] = function () {
 			throw new RuntimeException('the handler broke');
 		};
-		$this->answer(new THttpClientResponse(500), new THttpClientResponse(200), new THttpClientResponse(200));
+		$this->answer(new TResponse(500), new TResponse(200), new TResponse(200));
 
 		$future = TAsync::run(fn () => $sender->containingHandlerErrors(fn () => $sender->send(self::URL, ['id' => 1])));
 		$this->assertFalse($future->isComplete(), 'the contained send is waiting out its backoff');

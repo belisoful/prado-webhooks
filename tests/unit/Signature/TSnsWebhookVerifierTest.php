@@ -3,24 +3,7 @@
 use Belisoful\Prado\Web\Webhooks\Signature\TSnsWebhookVerifier;
 use Belisoful\Prado\Web\Webhooks\TWebhookRequest;
 use Prado\Exceptions\TConfigurationException;
-use Prado\IO\HttpClient\THttpClient;
-use Prado\IO\HttpClient\THttpClientResponse;
-
-/**
- * Serves the signing certificate the message names.
- */
-class TestSnsHttpClient extends THttpClient
-{
-	public array $urls = [];
-	public string $certificate = '';
-
-	public function download(string $method, string $url, array $headers = [], ?string $body = null): THttpClientResponse
-	{
-		$this->urls[] = $url;
-
-		return new THttpClientResponse(200, [], $this->certificate);
-	}
-}
+use Prado\IO\Http\TResponse;
 
 class TSnsWebhookVerifierTest extends PHPUnit\Framework\TestCase
 {
@@ -32,7 +15,7 @@ class TSnsWebhookVerifierTest extends PHPUnit\Framework\TestCase
 	private static string $privateKey;
 	private static string $publicKey;
 
-	private TestSnsHttpClient $_client;
+	private WebhookTestHttpClient $_client;
 
 	public static function setUpBeforeClass(): void
 	{
@@ -44,8 +27,8 @@ class TSnsWebhookVerifierTest extends PHPUnit\Framework\TestCase
 
 	protected function setUp(): void
 	{
-		$this->_client = new TestSnsHttpClient();
-		$this->_client->certificate = self::$publicKey;
+		$this->_client = new WebhookTestHttpClient();
+		$this->_client->answers = [new TResponse(200, [], self::$publicKey)];
 	}
 
 	private function verifier(string $topic = self::TOPIC): TSnsWebhookVerifier
@@ -92,7 +75,7 @@ class TSnsWebhookVerifierTest extends PHPUnit\Framework\TestCase
 	public function testVerifiesASignedNotification()
 	{
 		$this->assertTrue($this->verifier()->verify($this->request($this->message())));
-		$this->assertSame([self::CERT_URL], $this->_client->urls);
+		$this->assertSame([self::CERT_URL], $this->_client->urls());
 	}
 
 	public function testTheSubjectIsSignedOnlyWhenTheMessageCarriesIt()
@@ -199,7 +182,7 @@ class TSnsWebhookVerifierTest extends PHPUnit\Framework\TestCase
 		$message = $this->message(['SigningCertURL' => 'https://attacker.example.net/key.pem']);
 
 		$this->assertFalse($this->verifier()->verify($this->request($message)));
-		$this->assertSame([], $this->_client->urls);
+		$this->assertSame([], $this->_client->urls());
 	}
 
 	public function testTheDefaultCertificatePatternAcceptsAnyRegionAndChina()
@@ -355,7 +338,7 @@ class TSnsWebhookVerifierTest extends PHPUnit\Framework\TestCase
 		$message['SignatureVersion'] = $value;
 
 		$this->assertFalse($this->verifier()->verify($this->request($message)));
-		$this->assertSame([], $this->_client->urls, 'nothing is fetched for a message that cannot be verified');
+		$this->assertSame([], $this->_client->urls(), 'nothing is fetched for a message that cannot be verified');
 	}
 
 	public function testAWholeNumberSignatureVersionIsReadAsItsText()
@@ -378,7 +361,7 @@ class TSnsWebhookVerifierTest extends PHPUnit\Framework\TestCase
 		$message['Signature'] = $value;
 
 		$this->assertFalse($this->verifier()->verify($this->request($message)));
-		$this->assertSame([], $this->_client->urls, 'no signature, no fetch');
+		$this->assertSame([], $this->_client->urls(), 'no signature, no fetch');
 	}
 
 	/**
@@ -391,7 +374,7 @@ class TSnsWebhookVerifierTest extends PHPUnit\Framework\TestCase
 		$message['SigningCertURL'] = $value;
 
 		$this->assertFalse($this->verifier()->verify($this->request($message)));
-		$this->assertSame([], $this->_client->urls);
+		$this->assertSame([], $this->_client->urls());
 	}
 
 	/**
@@ -503,7 +486,7 @@ class TSnsWebhookVerifierTest extends PHPUnit\Framework\TestCase
 		] as $url) {
 			$this->assertFalse($this->verifier()->verify($this->request($this->message(['SigningCertURL' => $url]))), $url);
 		}
-		$this->assertSame([], $this->_client->urls);
+		$this->assertSame([], $this->_client->urls());
 	}
 
 	public function testAMessageWithNoSignatureNeverFetchesTheCertificate()
@@ -515,7 +498,7 @@ class TSnsWebhookVerifierTest extends PHPUnit\Framework\TestCase
 		$message['Signature'] = '';
 		$this->assertFalse($this->verifier()->verify($this->request($message)));
 
-		$this->assertSame([], $this->_client->urls, 'an unsigned body must not cost a network round trip');
+		$this->assertSame([], $this->_client->urls(), 'an unsigned body must not cost a network round trip');
 	}
 
 	// ── MaxAge ─────────────────────────────────────────────────────────────────

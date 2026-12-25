@@ -8,27 +8,7 @@ use Prado\Exceptions\TInvalidDataValueException;
 use Prado\IO\HttpClient\THttpClient;
 use Prado\IO\HttpClient\THttpClientException;
 use Prado\Caching\ICache;
-use Prado\IO\HttpClient\THttpClientResponse;
-
-/**
- * A transport that answers certificate fetches from a script, and records what was asked.
- */
-class TestCertificateHttpClient extends THttpClient
-{
-	public array $urls = [];
-	public ?THttpClientResponse $response = null;
-	public ?Throwable $failure = null;
-
-	public function download(string $method, string $url, array $headers = [], ?string $body = null): THttpClientResponse
-	{
-		$this->urls[] = $url;
-		if ($this->failure !== null) {
-			throw $this->failure;
-		}
-
-		return $this->response ?? new THttpClientResponse(200);
-	}
-}
+use Prado\IO\Http\TResponse;
 
 /**
  * The smallest cache that satisfies ICache, so the fetch-once behavior can be observed.
@@ -467,7 +447,7 @@ class TPublicKeyWebhookSignatureTest extends PHPUnit\Framework\TestCase
 
 	// ── Certificates named by the request ──────────────────────────────────────
 
-	private function certificateVerifier(TestCertificateHttpClient $client): TPublicKeyWebhookSignature
+	private function certificateVerifier(WebhookTestHttpClient $client): TPublicKeyWebhookSignature
 	{
 		$signature = new TPublicKeyWebhookSignature();
 		$signature->setHeader('X-Signature');
@@ -480,34 +460,34 @@ class TPublicKeyWebhookSignatureTest extends PHPUnit\Framework\TestCase
 
 	public function testACertificateNamedByTheRequestIsFetchedAndUsed()
 	{
-		$client = new TestCertificateHttpClient();
-		$client->response = new THttpClientResponse(200, [], self::$publicKey);
+		$client = new WebhookTestHttpClient();
+		$client->answers = [new TResponse(200, [], self::$publicKey)];
 		$signature = $this->certificateVerifier($client);
 
 		$headers = $this->signer()->sign($this->request());
 		$headers['X-Cert-Url'] = 'https://certs.example.com/key.pem';
 
 		$this->assertTrue($signature->verify($this->request($headers)));
-		$this->assertSame(['https://certs.example.com/key.pem'], $client->urls);
+		$this->assertSame(['https://certs.example.com/key.pem'], $client->urls());
 	}
 
 	public function testACertificateUrlOutsideTheAllowListIsNeverFetched()
 	{
 		// The server-side request forgery this guard exists for.
-		$client = new TestCertificateHttpClient();
-		$client->response = new THttpClientResponse(200, [], self::$publicKey);
+		$client = new WebhookTestHttpClient();
+		$client->answers = [new TResponse(200, [], self::$publicKey)];
 		$signature = $this->certificateVerifier($client);
 
 		$headers = $this->signer()->sign($this->request());
 		$headers['X-Cert-Url'] = 'https://attacker.example.net/key.pem';
 
 		$this->assertFalse($signature->verify($this->request($headers)));
-		$this->assertSame([], $client->urls);
+		$this->assertSame([], $client->urls());
 	}
 
 	public function testACertificateUrlIsRefusedOutrightWithoutAnAllowList()
 	{
-		$client = new TestCertificateHttpClient();
+		$client = new WebhookTestHttpClient();
 		$signature = $this->certificateVerifier($client);
 		$signature->setCertificateUrlPattern('');
 
@@ -518,8 +498,8 @@ class TPublicKeyWebhookSignatureTest extends PHPUnit\Framework\TestCase
 
 	public function testAFetchThatFailsRefusesTheDeliveryRatherThanThrowing()
 	{
-		$client = new TestCertificateHttpClient();
-		$client->failure = new THttpClientException('Connection refused');
+		$client = new WebhookTestHttpClient();
+		$client->answers = [new THttpClientException('Connection refused')];
 		$signature = $this->certificateVerifier($client);
 
 		$headers = $this->signer()->sign($this->request());
@@ -528,10 +508,25 @@ class TPublicKeyWebhookSignatureTest extends PHPUnit\Framework\TestCase
 		$this->assertFalse($signature->verify($this->request($headers)));
 	}
 
+	public function testACertificateUrlNoRequestCanBeMadeToRefusesTheDeliveryRatherThanThrowing()
+	{
+		// The URL came out of the request. One the allow list lets through and the framework
+		// cannot parse is still an unverified delivery, not a 500.
+		$client = new WebhookTestHttpClient();
+		$signature = $this->certificateVerifier($client);
+		$signature->setCertificateUrlPattern('#^https://#');
+
+		$headers = $this->signer()->sign($this->request());
+		$headers['X-Cert-Url'] = 'https://münchen.example/key.pem';
+
+		$this->assertFalse($signature->verify($this->request($headers)));
+		$this->assertSame([], $client->urls());
+	}
+
 	public function testAFetchedThingThatIsNotAKeyRefusesTheDelivery()
 	{
-		$client = new TestCertificateHttpClient();
-		$client->response = new THttpClientResponse(200, [], 'not a certificate');
+		$client = new WebhookTestHttpClient();
+		$client->answers = [new TResponse(200, [], 'not a certificate')];
 		$signature = $this->certificateVerifier($client);
 
 		$headers = $this->signer()->sign($this->request());
@@ -542,8 +537,8 @@ class TPublicKeyWebhookSignatureTest extends PHPUnit\Framework\TestCase
 
 	public function testANotFoundCertificateRefusesTheDelivery()
 	{
-		$client = new TestCertificateHttpClient();
-		$client->response = new THttpClientResponse(404, [], '');
+		$client = new WebhookTestHttpClient();
+		$client->answers = [new TResponse(404, [], '')];
 		$signature = $this->certificateVerifier($client);
 
 		$this->assertFalse($signature->verify($this->request(['X-Cert-Url' => 'https://certs.example.com/key.pem'])));
@@ -551,8 +546,8 @@ class TPublicKeyWebhookSignatureTest extends PHPUnit\Framework\TestCase
 
 	public function testAFetchedCertificateIsCachedAndNotFetchedAgain()
 	{
-		$client = new TestCertificateHttpClient();
-		$client->response = new THttpClientResponse(200, [], self::$publicKey);
+		$client = new WebhookTestHttpClient();
+		$client->answers = [new TResponse(200, [], self::$publicKey)];
 		$cache = new TestWebhookCache();
 
 		$headers = $this->signer()->sign($this->request());
@@ -565,15 +560,15 @@ class TPublicKeyWebhookSignatureTest extends PHPUnit\Framework\TestCase
 			$this->assertTrue($signature->verify($this->request($headers)));
 		}
 
-		$this->assertCount(1, $client->urls, 'the certificate is fetched once');
+		$this->assertCount(1, $client->urls(), 'the certificate is fetched once');
 		$this->assertSame(1, $cache->writes);
 		$this->assertGreaterThanOrEqual(3, $cache->reads);
 	}
 
 	public function testTheCacheTtlIsHonouredAsConfigured()
 	{
-		$client = new TestCertificateHttpClient();
-		$client->response = new THttpClientResponse(200, [], self::$publicKey);
+		$client = new WebhookTestHttpClient();
+		$client->answers = [new TResponse(200, [], self::$publicKey)];
 		$signature = $this->certificateVerifier($client);
 		$signature->setCacheTtl(60);
 		$cache = new TestWebhookCache();
@@ -589,18 +584,18 @@ class TPublicKeyWebhookSignatureTest extends PHPUnit\Framework\TestCase
 
 	public function testARequestNamingNoCertificateIsRefused()
 	{
-		$client = new TestCertificateHttpClient();
+		$client = new WebhookTestHttpClient();
 
 		$this->assertFalse($this->certificateVerifier($client)->verify($this->request(['X-Signature' => 'abc'])));
-		$this->assertSame([], $client->urls);
+		$this->assertSame([], $client->urls());
 	}
 
 	public function testARequestPresentingNoSignatureNeverFetchesTheCertificate()
 	{
 		// The cheapest thing an attacker can send must not cost a network round trip: the
 		// presented signature is checked for before the URL it names is ever fetched.
-		$client = new TestCertificateHttpClient();
-		$client->response = new THttpClientResponse(200, [], self::$publicKey);
+		$client = new WebhookTestHttpClient();
+		$client->answers = [new TResponse(200, [], self::$publicKey)];
 		$signature = $this->certificateVerifier($client);
 
 		$this->assertFalse($signature->verify($this->request(['X-Cert-Url' => 'https://certs.example.com/key.pem'])));
@@ -608,7 +603,7 @@ class TPublicKeyWebhookSignatureTest extends PHPUnit\Framework\TestCase
 			'X-Cert-Url' => 'https://certs.example.com/key.pem',
 			'X-Signature' => '',
 		])));
-		$this->assertSame([], $client->urls);
+		$this->assertSame([], $client->urls());
 	}
 
 	public function testAConfiguredKeyStillFailsAsConfigurationWhenNothingIsPresented()
@@ -637,8 +632,8 @@ class TPublicKeyWebhookSignatureTest extends PHPUnit\Framework\TestCase
 	{
 		// Caching a non-key would refuse every delivery until it expired, and would let one
 		// bad response from the provider's host outlive itself.
-		$client = new TestCertificateHttpClient();
-		$client->response = new THttpClientResponse(200, [], 'not a certificate');
+		$client = new WebhookTestHttpClient();
+		$client->answers = [new TResponse(200, [], 'not a certificate')];
 		$cache = new TestWebhookCache();
 		$signature = $this->certificateVerifier($client);
 		$signature->setCache($cache);
@@ -651,16 +646,16 @@ class TPublicKeyWebhookSignatureTest extends PHPUnit\Framework\TestCase
 		$this->assertSame([], $cache->entries);
 
 		// Once the host serves the key, it is used and cached.
-		$client->response = new THttpClientResponse(200, [], self::$publicKey);
+		$client->answers = [new TResponse(200, [], self::$publicKey)];
 		$this->assertTrue($signature->verify($this->request($headers)));
 		$this->assertSame(1, $cache->writes);
-		$this->assertCount(2, $client->urls);
+		$this->assertCount(2, $client->urls());
 	}
 
 	public function testAnOversizedCertificateBodyIsRefusedAndNotCached()
 	{
-		$client = new TestCertificateHttpClient();
-		$client->response = new THttpClientResponse(200, [], self::$publicKey);
+		$client = new WebhookTestHttpClient();
+		$client->answers = [new TResponse(200, [], self::$publicKey)];
 		$cache = new TestWebhookCache();
 		$signature = $this->certificateVerifier($client);
 		$signature->setCache($cache);

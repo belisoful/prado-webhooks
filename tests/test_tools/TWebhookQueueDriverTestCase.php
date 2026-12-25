@@ -9,11 +9,16 @@
  */
 
 use Belisoful\Prado\Web\Webhooks\TDbWebhookQueue;
+use Belisoful\Prado\Web\Webhooks\TWebhookModule;
 use Belisoful\Prado\Web\Webhooks\TWebhookQueueItem;
 use Belisoful\Prado\Web\Webhooks\TWebhookQueueStatus;
+use Belisoful\Prado\Web\Webhooks\TWebhookSender;
 use Prado\Data\TDbConnection;
 use Prado\Exceptions\TConfigurationException;
 use Prado\Exceptions\TInvalidDataValueException;
+use Prado\IO\Http\TResponse;
+use Psr\Http\Message\RequestInterface;
+use Psr\Http\Message\ResponseInterface;
 
 /**
  * The queue's behaviour, against whichever database a subclass supplies.
@@ -326,6 +331,96 @@ abstract class TWebhookQueueDriverTestCase extends PHPUnit\Framework\TestCase
 		return [$first, $stale, $second, $held];
 	}
 
+	private function expireLeases(): void
+	{
+		$this->_db->createCommand(
+			'UPDATE ' . $this->_queue->getTableName() . ' SET leaseduntil = ' . (time() - 1) . ' WHERE leaseduntil > 0'
+		)->execute();
+	}
+
+	/** A module draining this table over a client of the test's, as one runner. */
+	private function runner(WebhookTestHttpClient $client): TWebhookModule
+	{
+		$sender = new TWebhookSender();
+		$sender->setHttpClient($client);
+		$module = new TWebhookModule();
+		$module->setSender($sender);
+		$module->setQueue($this->newQueue());
+
+		return $module;
+	}
+
+	public function testADeliveryThatKillsItsRunnerDoesNotCostTheOthersTheirAttempts()
+	{
+		// A runner that dies has claimed a whole batch and sent one of it. Only that one has
+		// had an attempt; the others used to run out of theirs without a single request.
+		$client = new class () extends WebhookTestHttpClient {
+			protected function respond(RequestInterface $request, array $options): ResponseInterface
+			{
+				$response = parent::respond($request, $options);
+				if (str_contains((string) $request->getUri(), 'poison')) {
+					// Never resumed: nothing after this line runs, as when the process is killed.
+					Fiber::suspend();
+				}
+
+				return $response;
+			}
+		};
+		$module = $this->runner($client);
+		$module->setQueueMaxAttempts(3);
+		foreach (['poison', 'good1', 'good2'] as $path) {
+			$module->queue('https://example.com/' . $path, ['id' => 1]);
+		}
+
+		for ($run = 0; $run < 4; $run++) {
+			$fiber = new Fiber(fn () => $module->drain());
+			$fiber->start();
+			unset($fiber);
+			$this->expireLeases();
+		}
+
+		$this->assertSame(
+			['poison', 'poison', 'poison', 'good1', 'good2'],
+			array_map('basename', $client->urls())
+		);
+		$this->assertSame(1, $this->_queue->getCount(), 'the two others were delivered');
+		$this->assertSame(1, $this->_queue->getCount(TWebhookQueueStatus::Failed), 'and this one still runs out');
+	}
+
+	public function testARunnerThatLostItsLeaseDoesNotSendTheRestOfItsBatch()
+	{
+		// The first receiver outlasts the lease, and another runner takes the batch over. The
+		// delivery in flight goes out twice, which at-least-once allows; the rest must not.
+		$client = new class () extends WebhookTestHttpClient {
+			public ?Closure $overtake = null;
+
+			protected function respond(RequestInterface $request, array $options): ResponseInterface
+			{
+				$response = parent::respond($request, $options);
+				$overtake = $this->overtake;
+				$this->overtake = null;
+				$overtake === null || $overtake();
+
+				return $response;
+			}
+		};
+		$first = $this->runner($client);
+		$second = $this->runner($client);
+		foreach (['slow', 'x1', 'x2'] as $path) {
+			$first->queue('https://example.com/' . $path, ['id' => 1]);
+		}
+		$client->overtake = function () use ($second) {
+			$this->expireLeases();
+			$second->drain();
+		};
+
+		$deliveries = $first->drain();
+
+		$this->assertSame(['slow', 'slow', 'x1', 'x2'], array_map('basename', $client->urls()));
+		$this->assertCount(1, $deliveries, 'what it did not send is not reported as sent');
+		$this->assertSame(0, $this->_queue->getCount());
+	}
+
 	private function leaseTokenInTheTable(): ?string
 	{
 		$token = $this->_db->createCommand(
@@ -351,14 +446,38 @@ abstract class TWebhookQueueDriverTestCase extends PHPUnit\Framework\TestCase
 		$this->assertSame([], $this->newQueue()->claim(10, 600), 'nobody else can claim it either');
 	}
 
-	public function testAStaleRunnerCannotDeleteTheRowAnotherIsSending()
+	public function testAnAcceptedDeliveryIsRecordedAfterItsLeaseWasLost()
 	{
-		[$first, $stale, , $held] = $this->overtaken();
+		// The receiver has it, whoever holds the lease now. Left pending, it would be sent
+		// again whenever the new holder failed or died.
+		[$first, $stale, $second, $held] = $this->overtaken();
 
 		$first->succeed($stale);
+		$this->assertSame(0, $this->_queue->getCount(), 'the row is finished with');
 
-		$this->assertSame(1, $this->_queue->getCount(), 'the row is still there');
-		$this->assertSame($held->getLeaseToken(), $this->leaseTokenInTheTable());
+		$held->setAttempts(1);
+		$second->reschedule(clone $held, 0);
+		$second->abandon($held);
+		$this->assertSame(0, $this->_queue->getCount(), 'and the other runner cannot bring it back');
+	}
+
+	public function testAnAcceptedDeliveryIsKeptAsDeliveredAfterItsLeaseWasLost()
+	{
+		[$first, $stale, $second, $held] = $this->overtaken();
+		$first->setKeepDelivered(true);
+		$second->begin($held, 600);
+		$second->begin($held, 600);
+
+		$stale->setAttempts(1);
+		$first->succeed($stale);
+		$held->setAttempts(1);
+		$second->reschedule(clone $held, 0);
+		$second->abandon($held);
+
+		$this->assertSame(1, $this->_queue->getCount(TWebhookQueueStatus::Delivered));
+		$this->assertSame(2, (int) $this->_db->createCommand('SELECT attempts FROM ' . $this->_queue->getTableName())->queryScalar());
+		$this->assertNull($this->leaseTokenInTheTable());
+		$this->assertSame([], $this->newQueue()->claim(10, 600));
 	}
 
 	public function testAStaleRunnerCannotAbandonWhatAnotherIsSending()
@@ -717,23 +836,59 @@ abstract class TWebhookQueueDriverTestCase extends PHPUnit\Framework\TestCase
 		$this->assertSame($payload, $this->_queue->claim(1, 60)[0]->getPayload());
 	}
 
-	public function testAnAttemptThatNeverReportedBackIsCountedWhenTheRowIsClaimedAgain()
+	public function testAnAttemptThatNeverReportedBackIsCounted()
 	{
 		// A runner that dies mid-attempt -- out of memory on a receiver's endless response --
-		// never writes its attempt back. Counted on the next claim, a delivery that takes its
+		// never writes its attempt back. Counted as it starts, a delivery that takes its
 		// runner down each time still runs out of attempts instead of stalling every batch.
-		$item = $this->item();
-		$this->_queue->enqueue($item);
-		$this->assertSame(0, $this->_queue->claim(10, 600)[0]->getAttempts());
-
-		$command = $this->_db->createCommand(
-			'UPDATE ' . $this->_queue->getTableName() . ' SET leaseduntil = :t WHERE tabuid = :id'
-		);
-		$command->bindValue(':t', time() - 1);
-		$command->bindValue(':id', $item->getId());
-		$command->execute();
+		$this->_queue->enqueue($this->item());
+		$claimed = $this->_queue->claim(10, 600)[0];
+		$this->assertTrue($this->_queue->begin($claimed, 600));
+		$this->assertSame(0, $claimed->getAttempts(), 'the caller adds it when it reports');
+		$this->expireLeases();
 
 		$this->assertSame(1, $this->newQueue()->claim(10, 600)[0]->getAttempts());
+	}
+
+	public function testAClaimThatWasNeverBegunCostsNoAttempt()
+	{
+		$this->_queue->enqueue($this->item());
+		$this->_queue->claim(10, 600);
+		$this->expireLeases();
+
+		$this->assertSame(0, $this->newQueue()->claim(10, 600)[0]->getAttempts());
+	}
+
+	public function testBeginningAnAttemptRenewsTheLease()
+	{
+		// Even one that has run out, as long as nobody took it over.
+		$this->_queue->enqueue($this->item());
+		$claimed = $this->_queue->claim(10, 600)[0];
+		$this->expireLeases();
+
+		$this->assertTrue($this->_queue->begin($claimed, 600));
+		$this->assertSame([], $this->newQueue()->claim(10, 600));
+
+		$claimed->setAttempts(1);
+		$this->_queue->reschedule($claimed, 0);
+		$this->assertSame(1, $this->newQueue()->claim(10, 600)[0]->getAttempts(), 'and is counted once');
+	}
+
+	public function testAnAttemptCannotBeginOnADeliveryThatIsNotTheRunners()
+	{
+		$never = $this->item();
+		$this->_queue->enqueue($never);
+		$this->assertFalse($this->_queue->begin($never, 600), 'never claimed');
+		$this->_queue->remove($never);
+
+		[$first, $stale, $second, $held] = $this->overtaken();
+		$this->assertFalse($first->begin($stale, 600), 'taken over');
+		$this->assertSame($held->getLeaseToken(), $this->leaseTokenInTheTable());
+
+		$first->setKeepDelivered(true);
+		$first->succeed($stale);
+		$this->assertFalse($second->begin($held, 600), 'finished by the other runner');
+		$this->assertSame(1, $this->_queue->getCount(TWebhookQueueStatus::Delivered));
 	}
 
 	public function testAnAttemptThatReportedBackIsNotCountedAgain()

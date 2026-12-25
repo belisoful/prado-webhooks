@@ -1,4 +1,5 @@
 {
+	"IWebhookAttemptQueue": "Belisoful\\Prado\\Web\\Webhooks\\IWebhookAttemptQueue",
 	"IWebhookQueue": "Belisoful\\Prado\\Web\\Webhooks\\IWebhookQueue",
 	"IWebhookSigner": "Belisoful\\Prado\\Web\\Webhooks\\Signature\\IWebhookSigner",
 	"IWebhookVerifier": "Belisoful\\Prado\\Web\\Webhooks\\Signature\\IWebhookVerifier",
