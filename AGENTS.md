@@ -38,6 +38,7 @@ src/TWebhookSender.php             outbound: delivery, signing, the retry policy
 src/TWebhookTarget.php             outbound: one subscription; ensure() takes the app's own rows
 src/TWebhookDelivery.php           outbound: the event parameter during a send, the record after
 src/IWebhookQueue.php              deferred: the contract a durable queue meets
+src/IWebhookAttemptQueue.php       deferred: the same, told as each attempt starts
 src/TDbWebhookQueue.php            deferred: that contract over a database table, leased not locked
 src/TWebhookQueueItem.php          deferred: one waiting delivery, and the onDequeue parameter
 src/TWebhookQueueStatus.php        deferred: pending, delivered, failed
@@ -181,9 +182,19 @@ every test still passes.
 - **A queue is at-least-once, so a delivery id is load-bearing.** It has to be the same on
   every attempt -- across retries inside a run and across the hours a queued delivery
   spans -- or a receiver cannot tell a repeat from a new event.
-- **A lease has to fence the write-back, not just the claim.** A runner that finishes after
-  its lease expired must not be able to overwrite or delete the row somebody else now holds;
-  every write names the lease token. Guarding only the claim looks correct and is not.
+- **A lease has to fence the write-back of a failure, not just the claim.** A runner whose
+  attempt failed after its lease expired must not be able to reschedule or abandon the row
+  somebody else now holds; those writes name the lease token. Guarding only the claim looks
+  correct and is not.
+- **A success is recorded whoever holds the lease.** The receiver has the delivery, and a row
+  left pending is sent again. `succeed()` matches by id alone.
+- **An attempt belongs to a delivery, not to the batch.** `IWebhookAttemptQueue::begin()`
+  confirms the claim, counts the attempt and renews the lease in one statement, right before
+  the request. Counted when a batch is claimed, a delivery that kills its runner uses up the
+  attempts of the ones beside it.
+- **Sign the URL that is requested, not the one that was configured.** The framework's request
+  normalizes a URL, and the receiver only sees the result; `TWebhookSender::requestUrl()` is
+  the one place that says what it is.
 - **A drain must survive its worst row.** One delivery that cannot be built has to cost that
   delivery an attempt, not end the run -- a run that dies part way is claimed again next
   time, so an uncontained failure stops the queue permanently rather than once.
@@ -208,8 +219,9 @@ The framework is at `vendor/pradosoft/prado/`, with its own `AGENTS.md`. What ma
   `TAsync::sleep()`, never `usleep` or `sleep`: from the main fiber it runs the loop until the
   timer fires, and from a worker fiber -- a `send()` inside `TAsync::run()` or a cron task --
   it yields. `TWebhookSender::pause()` is the one wait in this package, and that is what it
-  does. A drain makes one attempt per delivery, so it never pauses; its HTTP request blocks
-  the process unless the sender's `HttpClient` is a `TCurlMultiHttpClient`.
+  does. A drain makes one attempt per delivery, so it never pauses; its HTTP request
+  yields too when it is made in a worker fiber, where `THttpClient` picks an asynchronous
+  handler; a client given a blocking `Handler` holds the process instead.
 - `TCronModule` runs tasks in fibers with `Concurrency`, so two drains, or a drain and an
   inline `send()`, can interleave on the one sender the module owns. Per-call state never
   goes on the sender or the module: it goes in `TFiberContext`, as

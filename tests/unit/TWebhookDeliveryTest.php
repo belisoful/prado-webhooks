@@ -2,7 +2,7 @@
 
 use Belisoful\Prado\Web\Webhooks\TWebhookDelivery;
 use Belisoful\Prado\Web\Webhooks\TWebhookTarget;
-use Prado\IO\HttpClient\THttpClientResponse;
+use Prado\IO\Http\TResponse;
 
 class TWebhookDeliveryTest extends PHPUnit\Framework\TestCase
 {
@@ -47,7 +47,7 @@ class TWebhookDeliveryTest extends PHPUnit\Framework\TestCase
 	public function testATwoHundredIsSuccessful()
 	{
 		$delivery = $this->delivery();
-		$delivery->setResponse(new THttpClientResponse(202));
+		$delivery->setResponse(new TResponse(202));
 
 		$this->assertTrue($delivery->getSuccessful());
 		$this->assertSame('HTTP 202', $delivery->getStatusText());
@@ -56,7 +56,7 @@ class TWebhookDeliveryTest extends PHPUnit\Framework\TestCase
 	public function testAFiveHundredIsNotSuccessful()
 	{
 		$delivery = $this->delivery();
-		$delivery->setResponse(new THttpClientResponse(500));
+		$delivery->setResponse(new TResponse(500));
 
 		$this->assertFalse($delivery->getSuccessful());
 		$this->assertSame('HTTP 500', $delivery->getStatusText());
@@ -67,7 +67,7 @@ class TWebhookDeliveryTest extends PHPUnit\Framework\TestCase
 		// The two are mutually exclusive accounts of the same attempt, so setting one clears
 		// the other rather than leaving a delivery that claims both.
 		$delivery = $this->delivery();
-		$delivery->setResponse(new THttpClientResponse(500));
+		$delivery->setResponse(new TResponse(500));
 		$delivery->setError('Connection refused');
 
 		$this->assertNull($delivery->getResponse());
@@ -79,7 +79,7 @@ class TWebhookDeliveryTest extends PHPUnit\Framework\TestCase
 	{
 		$delivery = $this->delivery();
 		$delivery->setError('Connection refused');
-		$delivery->setResponse(new THttpClientResponse(200));
+		$delivery->setResponse(new TResponse(200));
 
 		$this->assertNull($delivery->getError());
 		$this->assertTrue($delivery->getSuccessful());
@@ -135,7 +135,7 @@ class TWebhookDeliveryTest extends PHPUnit\Framework\TestCase
 	public function testAHandlerErrorDoesNotChangeWhetherTheDeliveryArrived()
 	{
 		$delivery = $this->delivery();
-		$delivery->setResponse(new THttpClientResponse(200));
+		$delivery->setResponse(new TResponse(200));
 		$delivery->setHandlerError('the handler broke');
 
 		$this->assertTrue($delivery->getSuccessful());

@@ -45,7 +45,8 @@
 		"ext-mbstring": "*",
 		"ext-openssl": "*",
 		"composer-runtime-api": "^2.0",
-		"pradosoft/prado": "^4.4@dev"
+		"pradosoft/prado": "^4.4@dev",
+		"psr/http-message": "^2.0"
 	},
 	"require-dev": {
 		"phpunit/phpunit": "^10",
@@ -54,7 +55,7 @@
 		"phpstan/phpstan": "^2.1.22"
 	},
 	"suggest": {
-		"ext-curl": "The default transport for sending deliveries and fetching certificates; PHP streams are used without it",
+		"ext-curl": "The default transport for sending deliveries and fetching certificates; sockets are used without it",
 		"ext-pdo": "Required by TDbWebhookQueue, the database queue for deferred deliveries",
 		"ext-sodium": "Enables the ed25519 algorithm of THttpMessageWebhookSignature"
 	},

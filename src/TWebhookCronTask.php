@@ -47,9 +47,11 @@ use Prado\Util\Cron\TCronTask;
  * it has one, the sender's otherwise -- so a batch of 50 against a 10-second timeout is
  * potentially eight minutes of work on a once-a-minute schedule, and longer where targets
  * set more. Either keep that sum under the interval, or accept overlapping runs -- which is
- * safe, because {@see setLeaseSeconds LeaseSeconds} keeps two runs off the same delivery,
- * but is only safe while the lease outlasts the whole batch: the last delivery claimed is
- * still leased while every one before it is sent.
+ * safe, because {@see setLeaseSeconds LeaseSeconds} keeps two runs off the same delivery.
+ * With {@see TDbWebhookQueue}, or any {@see IWebhookAttemptQueue}, the lease is renewed for
+ * each delivery as its attempt starts, so it only has to outlast one attempt; a run that
+ * loses the rest of its batch meanwhile leaves it to the run that took it. With a queue that
+ * is only an {@see IWebhookQueue} it has to outlast the whole batch.
  *
  * @author Brad Anderson <belisoful@icloud.com>
  * @since 0.1.0
@@ -123,10 +125,9 @@ class TWebhookCronTask extends TCronTask
 	}
 
 	/**
-	 * Sets how long a run holds the deliveries it took. It has to outlast a whole batch, not
-	 * one attempt: a delivery claimed at the start of a run is still leased while the rest of
-	 * the batch is sent, and a lease that runs out in the meantime lets another run start the
-	 * same delivery alongside this one.
+	 * Sets how long a run holds the deliveries it took. It has to outlast one attempt, or
+	 * another run starts the same delivery alongside this one. With a queue that is not an
+	 * {@see IWebhookAttemptQueue} it has to outlast a whole batch, since nothing renews it.
 	 * @param mixed $value the lease in seconds; at least 1.
 	 */
 	public function setLeaseSeconds($value): void

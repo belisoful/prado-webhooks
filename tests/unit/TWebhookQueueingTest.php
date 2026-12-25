@@ -13,13 +13,14 @@ use Belisoful\Prado\Web\Webhooks\TWebhookSender;
 use Belisoful\Prado\Web\Webhooks\TWebhookTarget;
 use Prado\Exceptions\TConfigurationException;
 use Prado\Exceptions\TInvalidDataValueException;
-use Prado\IO\HttpClient\THttpClient;
 use Prado\IO\HttpClient\THttpClientException;
-use Prado\IO\HttpClient\THttpClientResponse;
+use Prado\IO\Http\TResponse;
 use Prado\TApplicationMode;
 use Prado\IO\Async\TAsync;
 use Prado\IO\Async\TCancellationToken;
 use Prado\IO\Async\TFiberContext;
+use Psr\Http\Message\RequestInterface;
+use Psr\Http\Message\ResponseInterface;
 
 /**
  * A queue in memory. It proves the contract is implementable by something that is not a
@@ -88,24 +89,6 @@ class TestArrayWebhookQueue implements IWebhookQueue
 	}
 }
 
-/** Answers from a script and records what it was asked. */
-class TestQueueHttpClient extends THttpClient
-{
-	public array $requests = [];
-	public array $answers = [];
-
-	public function download(string $method, string $url, array $headers = [], ?string $body = null): THttpClientResponse
-	{
-		$this->requests[] = ['url' => $url, 'headers' => $headers, 'body' => $body];
-		$answer = count($this->answers) > 1 ? array_shift($this->answers) : ($this->answers[0] ?? null);
-		if ($answer instanceof Throwable) {
-			throw $answer;
-		}
-
-		return $answer ?? new THttpClientResponse(200);
-	}
-}
-
 class TWebhookQueueingTest extends PHPUnit\Framework\TestCase
 {
 	use WebhookErrorCodeAssertions;
@@ -114,12 +97,12 @@ class TWebhookQueueingTest extends PHPUnit\Framework\TestCase
 
 	private TWebhookModule $_module;
 	private TestArrayWebhookQueue $_queue;
-	private TestQueueHttpClient $_client;
+	private WebhookTestHttpClient $_client;
 
 	protected function setUp(): void
 	{
 		$this->_queue = new TestArrayWebhookQueue();
-		$this->_client = new TestQueueHttpClient();
+		$this->_client = new WebhookTestHttpClient();
 
 		$sender = new TWebhookSender();
 		$sender->setHttpClient($this->_client);
@@ -341,7 +324,7 @@ class TWebhookQueueingTest extends PHPUnit\Framework\TestCase
 
 	public function testDrainingSendsWhatWasQueued()
 	{
-		$this->answer(new THttpClientResponse(200));
+		$this->answer(new TResponse(200));
 		$this->_module->queue(self::URL, ['id' => 1], 'invoice.paid');
 
 		$deliveries = $this->_module->drain();
@@ -357,7 +340,7 @@ class TWebhookQueueingTest extends PHPUnit\Framework\TestCase
 	public function testTheDeliveryIdIsTheQueuedOneAndSurvivesEveryAttempt()
 	{
 		// A queue is at-least-once, so this id is how a receiver recognises a repeat.
-		$this->answer(new THttpClientResponse(500));
+		$this->answer(new TResponse(500));
 		$item = $this->_module->queue(self::URL, ['id' => 1])[0];
 
 		$first = $this->_module->drain()[0];
@@ -375,7 +358,7 @@ class TWebhookQueueingTest extends PHPUnit\Framework\TestCase
 	public function testOneAttemptIsMadePerDrain()
 	{
 		// The queue owns the cadence; the sender must not spend three attempts in one run.
-		$this->answer(new THttpClientResponse(500));
+		$this->answer(new TResponse(500));
 		$this->_module->getSender()->setMaxAttempts(5);
 		$this->_module->queue(self::URL, ['id' => 1]);
 
@@ -386,7 +369,7 @@ class TWebhookQueueingTest extends PHPUnit\Framework\TestCase
 
 	public function testAFailedDeliveryGoesBackWithADoublingDelay()
 	{
-		$this->answer(new THttpClientResponse(503));
+		$this->answer(new TResponse(503));
 		$this->_module->setQueueRetryDelay(60);
 		$item = $this->_module->queue(self::URL, ['id' => 1])[0];
 
@@ -404,7 +387,7 @@ class TWebhookQueueingTest extends PHPUnit\Framework\TestCase
 
 	public function testTheDelayHasACeiling()
 	{
-		$this->answer(new THttpClientResponse(503));
+		$this->answer(new TResponse(503));
 		$this->_module->setQueueRetryDelay(60);
 		$this->_module->setQueueMaxRetryDelay(100);
 		$item = $this->_module->queue(self::URL, ['id' => 1])[0];
@@ -418,7 +401,7 @@ class TWebhookQueueingTest extends PHPUnit\Framework\TestCase
 
 	public function testADeliveryIsAbandonedOnceItRunsOutOfAttempts()
 	{
-		$this->answer(new THttpClientResponse(500));
+		$this->answer(new TResponse(500));
 		$this->_module->setQueueMaxAttempts(3);
 		$item = $this->_module->queue(self::URL, ['id' => 1])[0];
 
@@ -434,7 +417,7 @@ class TWebhookQueueingTest extends PHPUnit\Framework\TestCase
 
 	public function testATargetsOwnAttemptLimitWinsOverTheModules()
 	{
-		$this->answer(new THttpClientResponse(500));
+		$this->answer(new TResponse(500));
 		$this->_module->setQueueMaxAttempts(10);
 		$item = $this->_module->queue([['url' => self::URL, 'maxAttempts' => 2]], ['id' => 1])[0];
 
@@ -475,7 +458,7 @@ class TWebhookQueueingTest extends PHPUnit\Framework\TestCase
 	{
 		// The documented alternative to queueing the secret: store a reference, put the
 		// built target back on the way out.
-		$this->answer(new THttpClientResponse(200));
+		$this->answer(new TResponse(200));
 		$signature = new THmacWebhookSignature();
 		$signature->setSecret('never-written-down');
 
@@ -498,7 +481,7 @@ class TWebhookQueueingTest extends PHPUnit\Framework\TestCase
 		// Left to propagate, a row whose stored specification will not rebuild ends the run
 		// before the rest of the batch -- and is claimed again next time, so the queue never
 		// moves. A corrupt column, a row written by an older version, anything hand-edited.
-		$this->answer(new THttpClientResponse(200));
+		$this->answer(new TResponse(200));
 		$this->_module->queue('https://example.com/first', ['n' => 1]);
 		$this->_queue->enqueue($poison = new TWebhookQueueItem([], ['n' => 'corrupt']));
 		$this->_module->queue('https://example.com/third', ['n' => 3]);
@@ -529,7 +512,7 @@ class TWebhookQueueingTest extends PHPUnit\Framework\TestCase
 	{
 		// A configuration mistake reaches drain() as an exception from the signer, and must
 		// not cost the rest of the batch either.
-		$this->answer(new THttpClientResponse(200));
+		$this->answer(new TResponse(200));
 		$this->_module->onDequeue[] = function ($sender, TWebhookQueueItem $item) {
 			if (($item->getPayload()['n'] ?? null) !== 'unsigned') {
 				return;
@@ -553,7 +536,7 @@ class TWebhookQueueingTest extends PHPUnit\Framework\TestCase
 	{
 		// The request had been made and answered by the time the handler ran, so the answer
 		// stands. Treated as a failed attempt, the delivery was rescheduled and sent again.
-		$this->answer(new THttpClientResponse(200));
+		$this->answer(new TResponse(200));
 		$this->_module->getSender()->onDelivered[] = function () {
 			throw new RuntimeException('the handler broke');
 		};
@@ -574,7 +557,7 @@ class TWebhookQueueingTest extends PHPUnit\Framework\TestCase
 
 	public function testAThrowingFailedHandlerCostsOneAttemptNotTwo()
 	{
-		$this->answer(new THttpClientResponse(503));
+		$this->answer(new TResponse(503));
 		$this->_module->getSender()->onFailed[] = function () {
 			throw new RuntimeException('the handler broke');
 		};
@@ -588,7 +571,7 @@ class TWebhookQueueingTest extends PHPUnit\Framework\TestCase
 
 	public function testDrainRestoresTheSendersContainmentSettingWhateverItWas()
 	{
-		$this->answer(new THttpClientResponse(200));
+		$this->answer(new TResponse(200));
 		$sender = $this->_module->getSender();
 		$sender->setContainHandlerErrors(true);
 		$this->_module->queue(self::URL, ['id' => 1]);
@@ -614,7 +597,7 @@ class TWebhookQueueingTest extends PHPUnit\Framework\TestCase
 			}
 		};
 		$this->_module->setQueue($queue);
-		$this->answer(new THttpClientResponse(200));
+		$this->answer(new TResponse(200));
 		$item = $this->_module->queue(self::URL, ['id' => 1])[0];
 
 		$deliveries = $this->_module->drain();
@@ -629,7 +612,7 @@ class TWebhookQueueingTest extends PHPUnit\Framework\TestCase
 	{
 		// A receiver answering 429 with a Retry-After has said exactly when trying again
 		// stops being a waste; the backoff was only guessing.
-		$this->answer(new THttpClientResponse(429, ['Retry-After' => '120'], ''));
+		$this->answer(new TResponse(429, ['Retry-After' => '120'], ''));
 		$this->_module->setQueueRetryDelay(60);
 		$this->_module->queue(self::URL, ['id' => 1]);
 
@@ -640,7 +623,7 @@ class TWebhookQueueingTest extends PHPUnit\Framework\TestCase
 
 	public function testARetryAfterIsCappedAtTheQueuesCeilingNotTheSenders()
 	{
-		$this->answer(new THttpClientResponse(503, ['Retry-After' => '99999'], ''));
+		$this->answer(new TResponse(503, ['Retry-After' => '99999'], ''));
 		$this->_module->setQueueMaxRetryDelay(3600);
 		$this->_module->getSender()->setMaxRetryDelay(1000);
 		$this->_module->queue(self::URL, ['id' => 1]);
@@ -652,7 +635,7 @@ class TWebhookQueueingTest extends PHPUnit\Framework\TestCase
 
 	public function testAnHttpDateRetryAfterIsHonoredByTheQueue()
 	{
-		$this->answer(new THttpClientResponse(503, ['Retry-After' => gmdate('D, d M Y H:i:s', time() + 600) . ' GMT'], ''));
+		$this->answer(new TResponse(503, ['Retry-After' => gmdate('D, d M Y H:i:s', time() + 600) . ' GMT'], ''));
 		$this->_module->setQueueRetryDelay(60);
 		$this->_module->queue(self::URL, ['id' => 1]);
 
@@ -665,7 +648,7 @@ class TWebhookQueueingTest extends PHPUnit\Framework\TestCase
 
 	public function testWithoutARetryAfterTheBackoffStillApplies()
 	{
-		$this->answer(new THttpClientResponse(429));
+		$this->answer(new TResponse(429));
 		$this->_module->setQueueRetryDelay(60);
 		$this->_module->queue(self::URL, ['id' => 1]);
 
@@ -676,7 +659,7 @@ class TWebhookQueueingTest extends PHPUnit\Framework\TestCase
 
 	public function testARetryAfterDoesNotGrantAnExtraAttempt()
 	{
-		$this->answer(new THttpClientResponse(429, ['Retry-After' => '5'], ''));
+		$this->answer(new TResponse(429, ['Retry-After' => '5'], ''));
 		$this->_module->setQueueMaxAttempts(1);
 		$this->_module->queue(self::URL, ['id' => 1]);
 
@@ -688,7 +671,7 @@ class TWebhookQueueingTest extends PHPUnit\Framework\TestCase
 
 	public function testDrainingTakesNoMoreThanItIsAskedFor()
 	{
-		$this->answer(new THttpClientResponse(200));
+		$this->answer(new TResponse(200));
 		for ($i = 0; $i < 5; $i++) {
 			$this->_module->queue('https://example.com/hook' . $i, ['id' => $i]);
 		}
@@ -706,7 +689,7 @@ class TWebhookQueueingTest extends PHPUnit\Framework\TestCase
 
 	public function testTheCronTaskDrainsTheQueue()
 	{
-		$this->answer(new THttpClientResponse(200));
+		$this->answer(new TResponse(200));
 		$this->_module->queue(self::URL, ['id' => 1]);
 
 		$task = new class ($this->_module) extends TWebhookCronTask {
@@ -997,7 +980,7 @@ class TWebhookQueueingTest extends PHPUnit\Framework\TestCase
 	{
 		// A 410 is a receiver saying never; ten more signed copies over ten hours would
 		// only cost both ends. The queue applies the sender's own policy.
-		$this->answer(new THttpClientResponse(410));
+		$this->answer(new TResponse(410));
 		$this->_module->queue(self::URL, ['id' => 1]);
 
 		$this->_module->drain();
@@ -1008,7 +991,7 @@ class TWebhookQueueingTest extends PHPUnit\Framework\TestCase
 
 	public function testARetryAfterOnARefusedStatusDoesNotEarnARetry()
 	{
-		$this->answer(new THttpClientResponse(400, ['Retry-After' => '30'], ''));
+		$this->answer(new TResponse(400, ['Retry-After' => '30'], ''));
 		$this->_module->queue(self::URL, ['id' => 1]);
 
 		$this->_module->drain();
@@ -1019,7 +1002,7 @@ class TWebhookQueueingTest extends PHPUnit\Framework\TestCase
 
 	public function testARetryableStatusStillGoesBack()
 	{
-		$this->answer(new THttpClientResponse(503));
+		$this->answer(new TResponse(503));
 		$this->_module->queue(self::URL, ['id' => 1]);
 
 		$this->_module->drain();
@@ -1033,14 +1016,14 @@ class TWebhookQueueingTest extends PHPUnit\Framework\TestCase
 		// The sender is the module's and every fiber's. A drain that turned its
 		// ContainHandlerErrors on and back off swallowed the handler errors of an inline send
 		// in another fiber, and could switch containment off under a second drain.
-		$client = new class () extends TestQueueHttpClient {
-			public function download(string $method, string $url, array $headers = [], ?string $body = null): THttpClientResponse
+		$client = new class () extends WebhookTestHttpClient {
+			protected function respond(RequestInterface $request, array $options): ResponseInterface
 			{
-				if (str_contains($url, 'slow')) {
+				if (str_contains((string) $request->getUri(), 'slow')) {
 					TAsync::sleep(0.02);
 				}
 
-				return parent::download($method, $url, $headers, $body);
+				return parent::respond($request, $options);
 			}
 		};
 		$sender = $this->_module->getSender();
@@ -1082,7 +1065,7 @@ class TWebhookQueueingTest extends PHPUnit\Framework\TestCase
 
 	public function testACancelledRunReleasesWhatItHasNotAttempted()
 	{
-		$this->answer(new THttpClientResponse(200));
+		$this->answer(new TResponse(200));
 		$this->_module->queue(self::URL, ['id' => 1]);
 		$second = $this->_module->queue(self::URL, ['id' => 2])[0];
 		$token = new TCancellationToken();
@@ -1131,7 +1114,7 @@ class TWebhookQueueingTest extends PHPUnit\Framework\TestCase
 
 	public function testTheCronTaskWithoutADeadlineDrainsEverything()
 	{
-		$this->answer(new THttpClientResponse(200));
+		$this->answer(new TResponse(200));
 		$this->_module->queue(self::URL, ['id' => 1]);
 		$this->_module->queue(self::URL, ['id' => 2]);
 		$task = new class ($this->_module) extends TWebhookCronTask {

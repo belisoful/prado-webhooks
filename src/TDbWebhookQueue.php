@@ -53,11 +53,18 @@ use Prado\TPropertyValue;
  * had -- the lease, and that the row is still due -- so exactly one wins, and a row that
  * another runner rescheduled between the two statements is left for when it is due.
  *
- * A lease guards the claim; {@see ownedBy} guards the write-back. A runner that finishes
- * after its lease has expired finds its update matches nothing, so it cannot clear the lease
- * of whoever took the delivery over, nor delete the row from under it.
+ * A claim takes a batch, and {@see begin} takes each delivery of it when its turn comes: it
+ * counts the attempt and renews the lease, if the row is still this runner's. So a runner
+ * that dies costs an attempt only to the delivery it was sending, and one that lost its
+ * leases to a slow receiver leaves the rest of the batch to whoever took it over.
  *
- * Make {@see TWebhookCronTask::setLeaseSeconds LeaseSeconds} longer than an attempt can
+ * A lease guards the claim; {@see ownedBy} guards the write-back. A runner whose attempt
+ * failed after its lease expired finds its update matches nothing, so it cannot clear the
+ * lease of whoever took the delivery over. A success is the exception: the receiver has the
+ * delivery whoever holds the lease, so {@see succeed} records it regardless, and it is the
+ * other runner's write-back that then matches nothing.
+ *
+ * Make {@see TWebhookCronTask::setLeaseSeconds LeaseSeconds} longer than one attempt can
  * take all the same. A lease that expires while the first runner is still sending is a
  * second runner sending the same delivery alongside it -- allowed by at-least-once, and
  * still worth avoiding.
@@ -83,7 +90,7 @@ use Prado\TPropertyValue;
  * @author Brad Anderson <belisoful@icloud.com>
  * @since 0.1.0
  */
-class TDbWebhookQueue extends TModule implements IWebhookQueue
+class TDbWebhookQueue extends TModule implements IWebhookAttemptQueue
 {
 	/** @var string the table used when none is named. */
 	public const DEFAULT_TABLE_NAME = 'webhook_queue';
@@ -208,7 +215,7 @@ class TDbWebhookQueue extends TModule implements IWebhookQueue
 	 * The second statement of a claim: stamps the lease on the deliveries found, where they
 	 * still qualify.
 	 *
-	 * A row whose previous lease ran out without a write-back has that attempt counted here.
+	 * No attempt is counted here. Being claimed is not being sent; {@see begin} counts.
 	 *
 	 * The `WHERE` repeats every condition {@see findDue} had rather than trusting it. The
 	 * lease, so that of two runners stamping the same row exactly one writes it and the
@@ -224,14 +231,8 @@ class TDbWebhookQueue extends TModule implements IWebhookQueue
 	 */
 	protected function stampLease(array $due, string $token, int $now, int $until): void
 	{
-		// A row still carrying a lease token when it is claimed again was last claimed by a
-		// runner that never wrote it back: it died mid-attempt, perhaps on the receiver's
-		// own response. That attempt is counted now, so a delivery that takes its runner down
-		// each time still runs out of attempts. The count is assigned before the token,
-		// because MySQL evaluates a SET left to right and would otherwise read the new token.
 		$command = $this->getDbConnection()->createCommand(
 			'UPDATE ' . $this->_tableName . ' SET'
-			. ' attempts = attempts + CASE WHEN leasetoken IS NULL THEN 0 ELSE 1 END,'
 			. ' leasetoken = :token, leaseduntil = :until, updatedtime = :now'
 			. ' WHERE tabuid IN (' . implode(', ', array_map('intval', $due)) . ')'
 			. ' AND status = :status AND nextattempt <= :duenow AND leaseduntil <= :leasenow'
@@ -262,18 +263,77 @@ class TDbWebhookQueue extends TModule implements IWebhookQueue
 	}
 
 	/**
-	 * Records that the target accepted the delivery.
+	 * Starts an attempt at a claimed delivery: counts it and renews the lease, if the row is
+	 * still this runner's.
+	 *
+	 * One statement, so nothing can take the row between the check and the count. A lease
+	 * that has run out but that nobody has taken over is still this runner's to renew.
+	 * Whether it matched is read from the affected rows, which holds on MySQL too, where a
+	 * row whose values do not change is not counted: the attempt always changes.
+	 *
+	 * @param \Belisoful\Prado\Web\Webhooks\TWebhookQueueItem $item the claimed delivery.
+	 * @param int $leaseSeconds how long the lease lasts from now.
+	 * @throws \Prado\Exceptions\TConfigurationException when there is no usable table.
+	 * @return bool whether the delivery may be sent; false when the row is another runner's,
+	 *   is finished, or was never claimed.
+	 * @since 0.2.0
+	 */
+	public function begin(TWebhookQueueItem $item, int $leaseSeconds): bool
+	{
+		if ($item->getLeaseToken() === null) {
+			return false;
+		}
+		$this->ensureTable();
+		$now = time();
+		$command = $this->getDbConnection()->createCommand(
+			'UPDATE ' . $this->_tableName . ' SET attempts = attempts + 1, leaseduntil = :until, updatedtime = :now'
+			. ' WHERE ' . $this->ownedBy($item) . ' AND status = :status'
+		);
+		$command->bindValue(':until', $now + max(1, $leaseSeconds));
+		$command->bindValue(':now', $now);
+		$command->bindValue(':status', TWebhookQueueStatus::Pending->value);
+		$this->bindOwnership($command, $item);
+
+		return $command->execute() === 1;
+	}
+
+	/**
+	 * Records that the target accepted the delivery, whoever holds its lease by now.
+	 *
+	 * The receiver has it, which no other runner's result can change. Left pending because
+	 * this runner's lease ran out while the receiver was answering, the delivery would be
+	 * sent again as soon as the runner that took it over failed or died.
+	 *
 	 * @param \Belisoful\Prado\Web\Webhooks\TWebhookQueueItem $item the claimed delivery.
 	 */
 	public function succeed(TWebhookQueueItem $item): void
 	{
+		$this->ensureTable();
+		$now = time();
 		$item->setStatus(TWebhookQueueStatus::Delivered);
-		if (!$this->_keepDelivered) {
-			$this->remove($item);
+		$item->setUpdatedTime($now);
 
-			return;
+		if ($this->_keepDelivered) {
+			$command = $this->getDbConnection()->createCommand(
+				'UPDATE ' . $this->_tableName . ' SET status = :status,'
+				. ' attempts = CASE WHEN attempts > :counted THEN attempts ELSE :attempts END,'
+				. ' laststatus = :laststatus, updatedtime = :now, leasetoken = NULL, leaseduntil = 0'
+				. ' WHERE tabuid = :tabuid'
+			);
+			$command->bindValue(':status', TWebhookQueueStatus::Delivered->value);
+			// The runner that took it over may have begun an attempt of its own since.
+			$command->bindValue(':counted', $item->getAttempts());
+			$command->bindValue(':attempts', $item->getAttempts());
+			$command->bindValue(':laststatus', $item->getLastStatus());
+			$command->bindValue(':now', $now);
+		} else {
+			$command = $this->getDbConnection()->createCommand(
+				'DELETE FROM ' . $this->_tableName . ' WHERE tabuid = :tabuid'
+			);
 		}
-		$this->finish($item, TWebhookQueueStatus::Delivered);
+		$command->bindValue(':tabuid', $item->getId());
+		$command->execute();
+		$item->setLeaseToken(null);
 	}
 
 	/**
@@ -342,8 +402,7 @@ class TDbWebhookQueue extends TModule implements IWebhookQueue
 	/**
 	 * Removes one delivery.
 	 *
-	 * A claimed delivery is removed while the caller still holds its lease, as every
-	 * write-back is. One that was never claimed has no lease to name, and is removed only
+	 * A claimed delivery is removed only while the caller still holds its lease. One that was never claimed has no lease to name, and is removed only
 	 * while nobody else holds one either: an application tidying up by id must not be able
 	 * to delete a row from under the runner that is sending it.
 	 *
@@ -438,7 +497,7 @@ class TDbWebhookQueue extends TModule implements IWebhookQueue
 
 	/**
 	 * The `WHERE` that writes a claimed delivery back, and only while this runner still holds
-	 * it.
+	 * it. Everything but {@see succeed} goes through it.
 	 *
 	 * A lease keeps two runners from *starting* the same delivery; it does nothing about a
 	 * runner that finishes after its lease has expired and somebody else has taken over. Such

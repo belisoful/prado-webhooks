@@ -12,16 +12,21 @@ namespace Belisoful\Prado\Web\Webhooks;
 
 use Belisoful\Prado\Web\Webhooks\Signature\IWebhookSigner;
 use Belisoful\Prado\Web\Webhooks\Signature\TWebhookSignature;
+use InvalidArgumentException;
 use Prado\Exceptions\TInvalidDataValueException;
 use Prado\IO\Async\TAsync;
 use Prado\IO\Async\TFiberContext;
-use Prado\IO\HttpClient\TCachedHttpClient;
+use Prado\IO\Http\TRequest;
 use Prado\IO\HttpClient\THttpClient;
 use Prado\IO\HttpClient\THttpClientException;
+use Prado\IO\HttpClient\THttpClientOption;
+use Prado\IO\TResourceUri;
 use Prado\TApplicationComponent;
 use Prado\TPropertyValue;
 use Prado\Web\THttpHeaderName;
 use Prado\Web\TMediaType;
+use Psr\Http\Message\RequestInterface;
+use Psr\Http\Message\ResponseInterface;
 use Throwable;
 
 /**
@@ -166,7 +171,6 @@ class TWebhookSender extends TApplicationComponent
 			return $delivery;
 		}
 
-		$client = $this->getHttpClient();
 		$timeout = $target->getTimeout() ?: $this->_timeout;
 		$attempts = $target->getMaxAttempts() ?: $this->_maxAttempts;
 		$delay = $target->getRetryDelay() ?: $this->_retryDelay;
@@ -176,26 +180,29 @@ class TWebhookSender extends TApplicationComponent
 			$delivery->setAttempts($attempt);
 			$wait = $this->backoff($delay, $attempt);
 
+			// Signed per attempt, not once: a timestamped scheme signs the moment it is
+			// sent, and a signature made before a backoff would be stale by the time the
+			// retry arrives.
+			$headers = $this->signHeaders($target, $delivery, $this->requestUrl($target));
+
 			try {
-				// Prepared per attempt, right before the request: a backoff yields the fiber, and
-				// another delivery on the same client may have set its own timeout meanwhile.
-				$this->prepareClient($client, $timeout);
-				// Signed per attempt, not once: a timestamped scheme signs the moment it is
-				// sent, and a signature made before a backoff would be stale by the time the
-				// retry arrives.
-				$response = $client->download(
-					$target->getMethod(),
-					$target->getUrl(),
-					$this->signHeaders($target, $delivery),
-					$delivery->getBody()
+				$response = $this->sendRequest(
+					new TRequest($target->getMethod(), $this->requestUrl($target), $headers, $delivery->getBody()),
+					$timeout
 				);
 				$delivery->setResponse($response);
-				if ($response->isSuccess() || !$this->isRetryable($response->getStatusCode())) {
+				if ($delivery->getSuccessful() || !$this->isRetryable($response->getStatusCode())) {
 					break;
 				}
 				$wait = $this->retryAfter($response) ?? $wait;
 			} catch (THttpClientException $e) {
 				$delivery->setError($e->getMessage());
+			} catch (InvalidArgumentException $e) {
+				// A URL or a header no request can carry. It costs this delivery, not the ones
+				// to the other targets, and trying it again would change nothing.
+				$delivery->setError($e->getMessage());
+
+				break;
 			}
 
 			if ($attempt < $attempts) {
@@ -210,31 +217,51 @@ class TWebhookSender extends TApplicationComponent
 	}
 
 	/**
-	 * Sets the timeout on the transport and turns redirects off, on every client a request
-	 * goes through.
+	 * The URL a delivery is requested at, which is the one a scheme over the URL has to sign.
 	 *
-	 * Set on every attempt rather than once when the client is built, so a client an
-	 * application substituted cannot follow a 3xx to somewhere the subscriber did not name.
-	 * A {@see \Prado\IO\HttpClient\TCachedHttpClient} keeps its own settings and hands a
-	 * POST straight to the client it wraps, so the settings go to that client as well;
-	 * otherwise a 307 would re-post the signed body to the host it names.
+	 * The framework's request lowercases the scheme and the host, drops a default port and an
+	 * empty query, and percent-encodes what a URL may not hold as it is, such as the brackets
+	 * of `?tag[]=1`. The receiver sees the result and never the URL as the target wrote it.
+	 * A fragment is not sent at all.
 	 *
-	 * @param \Prado\IO\HttpClient\THttpClient $client the transport.
-	 * @param int $timeout the timeout in seconds.
+	 * @param \Belisoful\Prado\Web\Webhooks\TWebhookTarget $target the target.
+	 * @return string the URL as it goes out, or the target's own when it cannot be parsed --
+	 *   which the request then refuses, and the delivery records.
 	 * @since 0.2.0
 	 */
-	protected function prepareClient(THttpClient $client, int $timeout): void
+	protected function requestUrl(TWebhookTarget $target): string
 	{
-		$seen = [];
-		while (!isset($seen[spl_object_id($client)])) {
-			$seen[spl_object_id($client)] = true;
-			$client->setTimeout($timeout);
-			$client->setFollowRedirects(false);
-			if (!($client instanceof TCachedHttpClient)) {
-				break;
-			}
-			$client = $client->getInner();
+		try {
+			return (string) (new TResourceUri($target->getUrl()))->withFragment('');
+		} catch (InvalidArgumentException) {
+			return $target->getUrl();
 		}
+	}
+
+	/**
+	 * Sends one signed request.
+	 *
+	 * The timeout and the refusal of redirects travel with the request as options rather than
+	 * being set on the client: whatever a substituted client's own settings say, a 3xx is not
+	 * followed to somewhere the subscriber did not name, and two deliveries interleaved on one
+	 * client keep a timeout each. A compressed response is not asked for, because nothing here
+	 * reads the body, and one that failed to decode would turn an accepted delivery into a
+	 * failed attempt.
+	 *
+	 * @param \Psr\Http\Message\RequestInterface $request the request.
+	 * @param int $timeout the timeout in seconds.
+	 * @throws \Prado\IO\HttpClient\THttpClientException when no response arrives.
+	 * @return \Psr\Http\Message\ResponseInterface the response, whatever its status.
+	 * @since 0.2.0
+	 */
+	protected function sendRequest(RequestInterface $request, int $timeout): ResponseInterface
+	{
+		return $this->getHttpClient()->send($request, [
+			THttpClientOption::TIMEOUT => $timeout,
+			THttpClientOption::ALLOW_REDIRECTS => false,
+			THttpClientOption::HTTP_ERRORS => false,
+			THttpClientOption::DECODE_CONTENT => false,
+		]);
 	}
 
 	/**
@@ -343,10 +370,11 @@ class TWebhookSender extends TApplicationComponent
 	 * Adds the signature headers to a delivery's own.
 	 * @param \Belisoful\Prado\Web\Webhooks\TWebhookTarget $target the target being delivered to.
 	 * @param \Belisoful\Prado\Web\Webhooks\TWebhookDelivery $delivery the delivery.
+	 * @param null|string $url the URL as it will be requested, or null for the target's own.
 	 * @throws \Prado\Exceptions\TConfigurationException when the signer is not configured.
 	 * @return array<string, string> the headers to send.
 	 */
-	protected function signHeaders(TWebhookTarget $target, TWebhookDelivery $delivery): array
+	protected function signHeaders(TWebhookTarget $target, TWebhookDelivery $delivery, ?string $url = null): array
 	{
 		$signer = $target->getSignature() ?? $this->_signature;
 		$headers = $delivery->getHeaders();
@@ -373,7 +401,7 @@ class TWebhookSender extends TApplicationComponent
 		// Content-Type actually sent.
 		$body = $delivery->getBody();
 		$parameters = $this->isFormEncoded($headers, $target->getContentType()) ? $this->formParameters($body) : [];
-		$request = new TWebhookRequest($target->getMethod(), $body, $headers, $target->getUrl(), $parameters);
+		$request = new TWebhookRequest($target->getMethod(), $body, $headers, $url ?? $target->getUrl(), $parameters);
 
 		return array_merge($headers, $signer->sign($request));
 	}
@@ -504,11 +532,11 @@ class TWebhookSender extends TApplicationComponent
 
 	/**
 	 * Reads a `Retry-After` as a delay, when the response gives one this package can use.
-	 * @param \Prado\IO\HttpClient\THttpClientResponse $response the response.
+	 * @param \Psr\Http\Message\ResponseInterface $response the response.
 	 * @return null|int the delay in milliseconds, capped at {@see getMaxRetryDelay
 	 *   MaxRetryDelay}, or null when the header is absent or unreadable.
 	 */
-	protected function retryAfter(\Prado\IO\HttpClient\THttpClientResponse $response): ?int
+	protected function retryAfter(ResponseInterface $response): ?int
 	{
 		$delay = $this->parseRetryAfter($response);
 
@@ -525,18 +553,17 @@ class TWebhookSender extends TApplicationComponent
 	 * {@see getMaxRetryDelay MaxRetryDelay}, and a queue spreading attempts over hours has
 	 * its own.
 	 *
-	 * @param \Prado\IO\HttpClient\THttpClientResponse $response the response.
+	 * @param \Psr\Http\Message\ResponseInterface $response the response.
 	 * @return null|int the delay in milliseconds, at least 0, or null when the header is
 	 *   absent or neither a number nor a date.
 	 * @since 0.1.0
 	 */
-	public function parseRetryAfter(\Prado\IO\HttpClient\THttpClientResponse $response): ?int
+	public function parseRetryAfter(ResponseInterface $response): ?int
 	{
-		$header = $response->getHeader(THttpHeaderName::RetryAfter);
-		if ($header === null || trim($header) === '') {
+		$header = trim($response->getHeaderLine(THttpHeaderName::RetryAfter));
+		if ($header === '') {
 			return null;
 		}
-		$header = trim($header);
 		if (is_numeric($header)) {
 			// A float past the int range casts to something platform-defined -- 0 on x86-64
 			// -- which would turn "wait forever" into "retry now". Saturate instead; every
@@ -571,9 +598,8 @@ class TWebhookSender extends TApplicationComponent
 	 * the main fiber it runs the event loop until the timer fires, and from a worker fiber
 	 * -- a send started with `TAsync::run()`, or from a cron task -- it yields, so a backoff
 	 * holds this delivery and nothing else. A `usleep` here would hold every fiber in the
-	 * process for the length of the backoff. The request itself yields only over a client
-	 * that does, such as {@see \Prado\IO\HttpClient\TCurlMultiHttpClient}; the default
-	 * from {@see \Prado\IO\HttpClient\THttpClient::create} blocks.
+	 * process for the length of the backoff. The request itself yields in a worker fiber too,
+	 * where the client chooses its own handler.
 	 *
 	 * @param int $milliseconds how long to wait; nothing or less waits not at all.
 	 */
@@ -619,14 +645,13 @@ class TWebhookSender extends TApplicationComponent
 	}
 
 	/**
-	 * @return \Prado\IO\HttpClient\THttpClient the transport deliveries go over. Created by
-	 *   {@see \Prado\IO\HttpClient\THttpClient::create} on first use, which is cURL where
-	 *   the extension is loaded and PHP streams otherwise.
+	 * @return \Prado\IO\HttpClient\THttpClient the transport deliveries go over, created on
+	 *   first use. It uses cURL where the extension is loaded and sockets otherwise.
 	 */
 	public function getHttpClient(): THttpClient
 	{
 		if ($this->_httpClient === null) {
-			$this->_httpClient = THttpClient::create();
+			$this->_httpClient = new THttpClient();
 			$this->_httpClient->setFollowRedirects(false);
 		}
 
@@ -638,9 +663,9 @@ class TWebhookSender extends TApplicationComponent
 	 * application substitutes a client of its own.
 	 *
 	 * Whatever the client's own `FollowRedirects` says, deliveries do not follow redirects:
-	 * {@see deliver} turns it off on every attempt, on the client and on the one a
-	 * {@see \Prado\IO\HttpClient\TCachedHttpClient} wraps, because following a 3xx would
-	 * post the signed body somewhere the subscriber did not name.
+	 * {@see sendRequest} refuses them with every request, because following a 3xx would post
+	 * the signed body somewhere the subscriber did not name. That option is the framework
+	 * client's, which is why another PSR-18 client is not accepted here.
 	 *
 	 * @param null|\Prado\IO\HttpClient\THttpClient $value the transport, or null to build the
 	 *   default again on next use.

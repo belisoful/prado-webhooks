@@ -415,10 +415,16 @@ class TWebhookModule extends TPluginModule
 	 * {@see TWebhookDelivery::getHandlerError HandlerError} and in the row's last status.
 	 * Treated as a failed attempt instead, an accepted delivery would be sent again.
 	 *
+	 * Where the queue is an {@see IWebhookAttemptQueue}, as {@see TDbWebhookQueue} is, each
+	 * delivery is confirmed, counted and leased again just before it is sent. One that another
+	 * runner has taken over in the meantime, because this run outlasted its lease, is left to
+	 * that runner.
+	 *
 	 * A delivery that already has every attempt it gets when it is claimed is abandoned
-	 * without another. A queue may count an attempt that never reported back -- the runner
-	 * ran out of memory on a receiver's endless response, or was killed -- and a delivery that
-	 * takes its runner down each time must still run out of attempts.
+	 * without another. An attempt counted before it is made stays counted when it never
+	 * reports back -- the runner ran out of memory on a receiver's endless response, or was
+	 * killed -- and a delivery that takes its runner down each time must still run out of
+	 * attempts.
 	 *
 	 * A drain stops between deliveries once the cancellation token under
 	 * {@see CANCELLATION_CONTEXT_KEY} in the fiber's context is cancelled, which is how a cron
@@ -426,7 +432,8 @@ class TWebhookModule extends TPluginModule
 	 * attempts unchanged, rather than waiting out the lease.
 	 *
 	 * @param int $limit how many deliveries to take.
-	 * @param int $leaseSeconds how long to hold them for.
+	 * @param int $leaseSeconds how long to hold them for: each from when its attempt starts,
+	 *   with an {@see IWebhookAttemptQueue}, and otherwise the batch from when it is claimed.
 	 * @throws \Prado\Exceptions\TConfigurationException when no queue is configured.
 	 * @return \Belisoful\Prado\Web\Webhooks\TWebhookDelivery[] what was attempted. A
 	 *   delivery that could not be built is absent, having never become one.
@@ -451,6 +458,10 @@ class TWebhookModule extends TPluginModule
 					$item->setLastStatus(self::STATUS_UNREPORTED);
 					$queue->abandon($item);
 
+					continue;
+				}
+				if ($queue instanceof IWebhookAttemptQueue && !$queue->begin($item, $leaseSeconds)) {
+					// Another runner took it over while this one was busy with the batch.
 					continue;
 				}
 				try {

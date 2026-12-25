@@ -200,8 +200,15 @@ The queue works on SQLite, MySQL and PostgreSQL; all three are exercised by CI.
 so a runner that is killed mid-attempt has its work picked up when the lease expires — which
 also means a delivery can go out twice if the runner dies after the receiver accepted it.
 That is what the delivery id is for, and it stays the same across every attempt. A runner
-whose lease has expired can no longer write its result back: the write names the lease, so a
-late finisher cannot disturb whoever holds the delivery now.
+whose attempt failed after its lease expired can no longer write that back: the write names
+the lease, so a late finisher cannot disturb whoever holds the delivery now. A success is
+recorded whoever holds the lease, because the receiver has the delivery either way.
+
+Each delivery is confirmed, counted and leased again just before it is sent. A runner that
+dies costs an attempt only to the delivery it was sending, and one that lost its leases to a
+slow receiver leaves the rest of its batch to the runner that took it over. A queue of your
+own gets the same by implementing `IWebhookAttemptQueue`; one that implements only
+`IWebhookQueue` is leased a batch at a time.
 
 A delivery that cannot be attempted at all — a stored target that will not rebuild, a signer
 with no key — does not take the rest of the batch with it. It uses up its attempts like any
@@ -237,12 +244,12 @@ quietly queueing a delivery that would go out unsigned.
 Sizing: one run sends up to `BatchSize` deliveries and holds them for `LeaseSeconds`. The
 worst case of a run is the sum of the batch's timeouts — each target's own `Timeout` where
 it sets one, the sender's otherwise — so keep that inside the cron interval, or accept
-overlapping runs, which is safe only while the lease outlasts a whole batch. A cron
+overlapping runs, which is safe while the lease outlasts one attempt. A cron
 `TaskTimeout` stops a run between deliveries and returns what it did not attempt at once.
-A runner that dies mid-attempt has that attempt counted when the delivery is claimed again,
-so a delivery that takes its runner down each time still runs out of attempts. Each request
-blocks the process for its duration; a sender whose `HttpClient` is a
-`TCurlMultiHttpClient` yields to the other cron tasks instead. Handlers that
+An attempt is counted as it starts, so a delivery that takes its runner down each time still
+runs out of attempts. A request made in a fiber, as from a cron task running alongside
+others, yields to them while it waits, unless the sender's `HttpClient` was given a `Handler`
+that blocks. Handlers that
 throw during a run are recorded on the delivery rather than turning an accepted delivery
 into a retry. `TWebhookPruneCronTask` takes a `BatchSize` too, to bound one prune. Target
 URLs are the application's; `TWebhookTarget::setUrlValidator()` is where it refuses

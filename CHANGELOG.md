@@ -19,11 +19,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   overrides it to skip the wait still does.
 - `ext-openssl` and `ext-mbstring` are required; both were already used unguarded. `ext-pdo`,
   `ext-curl` and `ext-sodium` are suggested.
+- PRADO's rewritten HTTP client is required, the PSR-18 `THttpClient` of the current 4.4
+  `master`; the package did not work with it before. `TWebhookDelivery::getResponse()`
+  returns a PSR-7 `ResponseInterface`, so its body is a stream, a header is read with
+  `getHeaderLine()`, and there is no `isSuccess()`: use `TWebhookDelivery::getSuccessful()`.
+  `TWebhookSender::parseRetryAfter()` takes one. `psr/http-message` is required for it.
+- A substituted `HttpClient` keeps its own timeout and redirect settings: the sender passes
+  its own with every request, so a redirect is refused and an interleaved delivery keeps its
+  timeout whatever the client says. A `TCachedHttpClient` is no longer a `THttpClient` in
+  PRADO and is not accepted; it never cached a delivery.
+- A request made in a fiber yields to the others while it waits, since the framework's client
+  chooses an asynchronous handler there.
+- A URL or header that no request can carry, such as a header value with a line break, fails
+  that delivery on its first attempt, and the targets after it are still sent to.
 - The SNS certificate URL pattern accepts only Amazon's own
   `SimpleNotificationService-<hex>.pem` file, not any `.pem` path on an SNS host.
-- A delivery whose runner never reported back -- killed, or out of memory on a receiver's
-  endless response -- has that attempt counted when it is claimed again, and is abandoned
-  once its attempts run out, with `TWebhookModule::STATUS_UNREPORTED` as its last status.
+- An attempt is counted as it starts, so one whose runner never reported back -- killed, or
+  out of memory on a receiver's endless response -- is counted too, and the delivery is
+  abandoned once its attempts run out, with `TWebhookModule::STATUS_UNREPORTED` as its last
+  status.
+- `IWebhookQueue::succeed()` is recorded whether or not the caller still holds the lease;
+  `reschedule()` and `abandon()` still need it. A queue of your own that guards `succeed()`
+  by the lease should stop.
+- `LeaseSeconds` has to outlast one attempt with `TDbWebhookQueue`, no longer the batch.
 - The service checks the method before reading the body, and reads a body without a
   declared length only to `MaxBodySize` plus one byte.
 - A request with no service parameter reaches `DefaultEndpoint`, as the property describes.
@@ -38,6 +56,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `IWebhookAttemptQueue`, a queue whose `begin()` confirms a claimed delivery, counts the
+  attempt and renews the lease just before it is sent. `TDbWebhookQueue` implements it; a
+  queue that implements only `IWebhookQueue` works as before.
 - `TWebhookSender::containingHandlerErrors()`, which contains handler errors for one fiber.
   A drain uses it instead of setting the sender-wide `ContainHandlerErrors`.
 - A drain stops between deliveries when a cron `TaskTimeout` cancels its run, and returns
@@ -60,10 +81,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Two drains in one process, or a drain and an inline send, could switch the sender's
   `ContainHandlerErrors` under each other, so a handler error after a 2xx sent an accepted
   delivery again.
-- A `TCachedHttpClient` substituted as the sender's client kept the timeout and the
-  no-redirects setting to itself, so a 307 re-posted the signed body to the host it named.
-  The settings now reach the client it wraps, and are applied per attempt, so an
-  interleaved delivery cannot change another's timeout.
+- A delivery that killed its runner used up the attempts of the others in its batch, which
+  were abandoned without having been sent. Only the delivery being sent is counted (#1).
+- A runner that lost its leases while a receiver was slow went on to send the rest of its
+  batch alongside the runner that had taken it over. It now skips them (#1).
+- A delivery accepted after its lease ran out was left pending, and could be sent again. It is
+  recorded (#2).
+- A signature over `{url}`, or over an RFC 9421 component of it, covers the URL as it is
+  requested. The framework's request lowercases the host, drops a default port and encodes
+  characters such as the brackets of `?tag[]=1`, so signed as configured it did not verify.
 - A `Retry-After` HTTP-date far in the future, such as `@99999999999999999`, made
   `parseRetryAfter()` throw a `TypeError`; it saturates as the seconds form does.
 - A queued payload holding an empty object or an object keyed `"0"`, `"1"`, ... came back
